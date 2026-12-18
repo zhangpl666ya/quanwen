@@ -1,16 +1,224 @@
 <!doctype html>
 <html lang="zh-CN">
-<meta charset="utf-8">
-<title>圈问</title>
-<link rel="icon" href="data:,">
-<link rel="stylesheet" href="page.css">
-<main class="dt-doc"><div id="pdf"></div></main>
-<aside>
-  <p id="warn" hidden>刚才的标注没存上。关掉重开再画，先别接着画。</p>
-  <div id="list"></div>
-  <p id="empty">圈一处，问一句</p>
-  <form id="more"><textarea rows="2" placeholder="接着问，或者问正在看的这一页"></textarea></form>
-</aside>
-<form id="ask" hidden><textarea rows="2" placeholder="问什么？直接回车＝讲讲这里"></textarea><div><button type="button" id="cancel">取消</button><button>问</button></div></form>
-<script type="module" src="page.js"></script>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>圈问</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23fcfbf9'/%3E%3Ccircle cx='16' cy='16' r='9.5' fill='none' stroke='%23c83722' stroke-width='3.2' stroke-linecap='round' stroke-dasharray='52 8'/%3E%3Ccircle cx='22.5' cy='10' r='2.2' fill='%23c83722'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="page.css">
+</head>
+<body>
+  <div class="app-shell">
+    <section class="doc-stage">
+      <aside id="toc-drawer" class="toc-drawer" hidden aria-label="目录与标记">
+        <div class="toc-head">
+          <div class="toc-tabs" role="tablist">
+            <button type="button" class="toc-tab is-on" data-tab="outline" role="tab" aria-selected="true">目录</button>
+            <button type="button" class="toc-tab" data-tab="marks" role="tab" aria-selected="false">标记</button>
+          </div>
+          <button type="button" id="toc-close" class="icon-btn" title="收起侧栏" aria-label="收起侧栏">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M12.5 5.5 8 10l4.5 4.5"/></svg>
+          </button>
+        </div>
+        <div id="toc-outline" class="toc-body"></div>
+        <div id="toc-marks" class="toc-body" hidden></div>
+      </aside>
+
+      <main class="dt-doc" id="doc-pane">
+        <div id="pdf"></div>
+        <div id="no-book" class="no-book" hidden>
+          <div class="no-book-card">
+            <div class="brand-ring" aria-hidden="true">
+              <svg viewBox="0 0 48 48"><circle cx="24" cy="24" r="16" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="88 14"/><circle cx="34.5" cy="14" r="3" fill="currentColor"/></svg>
+            </div>
+            <h1>圈问</h1>
+            <p class="no-book-sub">在 PDF 上圈一下，问一句，直接得到解答。</p>
+            <button type="button" id="welcome-open" class="primary-btn">打开一本 PDF</button>
+            <p class="no-book-hint">也可以直接把 PDF 文件拖进窗口</p>
+            <div id="welcome-recent" class="welcome-recent" hidden></div>
+          </div>
+        </div>
+      </main>
+    </section>
+
+    <div id="splitter" class="splitter" role="separator" aria-orientation="vertical" aria-label="调整左右栏宽度" title="拖动调整宽度，双击恢复默认"></div>
+
+    <aside id="panel" class="qa-panel">
+      <header class="panel-head">
+        <button type="button" id="book-btn" class="book-btn" title="切换或打开 PDF">
+          <svg class="book-ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M4.5 4.5A1.5 1.5 0 0 1 6 3h9.5v13H6a1.5 1.5 0 0 0-1.5 1.5m0-13v13m0 0A1.5 1.5 0 0 0 6 19h9.5"/></svg>
+          <span id="book-title" class="book-title">圈问</span>
+          <svg class="chev" viewBox="0 0 20 20" aria-hidden="true"><path d="m6.5 8 3.5 3.5L13.5 8"/></svg>
+        </button>
+
+        <div class="panel-actions">
+          <button type="button" id="search-btn" class="icon-btn" title="筛选与搜索问答（Ctrl+K）" aria-label="筛选与搜索问答" aria-pressed="false">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.2"/><path d="m13 13 3.5 3.5"/></svg>
+          </button>
+          <button type="button" id="settings-btn" class="icon-btn" title="设置与笔记" aria-label="设置与笔记" aria-expanded="false">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h12M4 10h12M4 14h12"/><circle cx="7.5" cy="6" r="1.6" fill="currentColor"/><circle cx="13" cy="10" r="1.6" fill="currentColor"/><circle cx="9" cy="14" r="1.6" fill="currentColor"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <div id="filter-bar" class="filter-bar" hidden>
+        <div class="search-box">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.2"/><path d="m13 13 3.5 3.5"/></svg>
+          <input id="search-input" type="search" placeholder="搜索问题或回答…" autocomplete="off">
+        </div>
+        <div class="filter-pills" role="tablist">
+          <button type="button" id="filter-all" class="pill is-on" data-filter="all">全部 <span class="pill-n">0</span></button>
+          <button type="button" id="filter-page" class="pill" data-filter="page">当前页 <span class="pill-n">0</span></button>
+        </div>
+      </div>
+
+      <div id="warn" class="warn-bar" hidden></div>
+
+      <div class="qa-scroll" id="qa-scroll">
+        <div id="list"></div>
+        <div id="empty" class="empty-state">
+          <div class="empty-mark" aria-hidden="true">
+            <svg viewBox="0 0 44 44"><circle cx="22" cy="22" r="14.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="78 13"/><circle cx="31.5" cy="13" r="2.6" fill="currentColor"/></svg>
+          </div>
+          <p class="empty-title">圈一处，问一句</p>
+          <ul class="empty-tips">
+            <li><span class="dot dot-red"></span>红笔在书页上圈画或点一下，直接向 AI 提问；空回车即「讲讲这里」</li>
+            <li><span class="dot dot-blue"></span>切换蓝色「标注」笔自由勾画，橡皮划过即可擦除（Ctrl+Z 撤销）</li>
+            <li><span class="dot dot-ink"></span>点击页上红色序号可定位问答，点击问题标题可回到原处</li>
+          </ul>
+        </div>
+        <div id="no-match" class="no-match" hidden>
+          <p id="no-match-text">这一页还没有提问</p>
+          <button type="button" id="no-match-reset" class="ghost-btn">查看全部问答</button>
+        </div>
+        <button type="button" id="to-bottom" class="to-bottom" hidden title="回到底部" aria-label="回到底部">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4.5v11m0 0 4-4m-4 4-4-4"/></svg>
+        </button>
+      </div>
+
+      <form id="more" class="composer">
+        <div class="composer-box">
+          <textarea id="more-text" rows="1" placeholder="接着问，或问正在看的这一页…"></textarea>
+          <div class="composer-foot">
+            <span class="composer-ctx">
+              <span id="more-page" class="ctx-page">第 1 页</span>
+              <span class="ctx-hint">Enter 发送 · Shift+Enter 换行</span>
+            </span>
+            <div class="composer-btns">
+              <button type="button" id="stop-btn" class="stop-btn" hidden>
+                <span class="stop-sq" aria-hidden="true"></span>停止
+              </button>
+              <button type="submit" id="send-btn" class="send-btn" title="发送问题（Enter）" aria-label="发送问题">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 15.5v-11m0 0-4.2 4.2M10 4.5l4.2 4.2"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </form>
+    </aside>
+  </div>
+
+  <!-- 圈完浮出的小框 -->
+  <form id="ask" class="ask-pop" hidden>
+    <div class="ask-head">
+      <span class="ask-dot" aria-hidden="true"></span>
+      <span id="ask-ctx" class="ask-ctx">第 1 页 · 圈选区域</span>
+      <span id="ask-look" class="ask-look" hidden>看图中…</span>
+    </div>
+    <p id="ask-quote" class="ask-quote" hidden></p>
+    <textarea id="ask-text" rows="2" placeholder="问什么？直接回车＝讲讲这里"></textarea>
+    <div class="ask-chips" id="ask-chips">
+      <button type="button" data-q="讲讲这里">讲讲这里</button>
+      <button type="button" data-q="补全这一步的推导过程">补全推导</button>
+      <button type="button" data-q="用直觉解释一下为什么成立">直觉解释</button>
+      <button type="button" data-q="举一个具体的例子说明">举个例子</button>
+    </div>
+    <div class="ask-foot">
+      <span class="ask-hint">Enter 问 · Esc 取消</span>
+      <div class="ask-actions">
+        <button type="button" id="cancel" class="ghost-btn">取消</button>
+        <button type="submit" class="primary-btn">问</button>
+      </div>
+    </div>
+  </form>
+
+  <!-- 切书弹层 -->
+  <div id="book-pop" class="popover book-pop" hidden>
+    <div class="pop-head">
+      <span>最近阅读</span>
+      <button type="button" id="open-pdf-btn" class="pop-action">打开 PDF…</button>
+    </div>
+    <div id="recent-list" class="recent-list"></div>
+    <div class="pop-foot">支持直接把 PDF 拖进窗口，原书挪位置也不丢记录</div>
+  </div>
+
+  <!-- 设置弹层 -->
+  <div id="settings-pop" class="popover settings-pop" hidden>
+    <div class="set-sec">
+      <div class="set-label">模型</div>
+      <div class="seg-choice" data-setting="model">
+        <button type="button" data-val="opus">Opus</button>
+        <button type="button" data-val="sonnet">Sonnet</button>
+        <button type="button" data-val="haiku">Haiku</button>
+      </div>
+    </div>
+    <div class="set-sec">
+      <div class="set-label">思考深度</div>
+      <div class="seg-choice" data-setting="effort">
+        <button type="button" data-val="low">快</button>
+        <button type="button" data-val="medium">中</button>
+        <button type="button" data-val="high">深</button>
+      </div>
+    </div>
+    <div class="set-sec">
+      <div class="set-label">纸面外观</div>
+      <div class="seg-choice" data-setting="theme">
+        <button type="button" data-val="light">素纸</button>
+        <button type="button" data-val="warm">暖纸</button>
+        <button type="button" data-val="dark">夜读</button>
+      </div>
+    </div>
+    <label class="set-toggle" id="invert-row">
+      <span>PDF 夜间反色护眼</span>
+      <input type="checkbox" id="pdf-invert-toggle">
+      <span class="switch" aria-hidden="true"></span>
+    </label>
+    <div class="set-divider"></div>
+    <div class="set-links">
+      <button type="button" id="act-reset-session" class="menu-item">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4.5 10a5.5 5.5 0 0 1 9.6-3.7M15.5 10a5.5 5.5 0 0 1-9.6 3.7M14.5 3.8v3h-3M5.5 16.2v-3h3"/></svg>
+        <span>新开对话记忆</span>
+      </button>
+      <button type="button" id="act-export-md" class="menu-item">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3.5v9m0 0-3.2-3.2M10 12.5l3.2-3.2M4.5 14.5v1a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1"/></svg>
+        <span>导出问答（Markdown）</span>
+      </button>
+      <button type="button" id="act-open-folder" class="menu-item">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 6.5A1.5 1.5 0 0 1 5 5h3.2l1.6 1.5H15a1.5 1.5 0 0 1 1.5 1.5v6.5A1.5 1.5 0 0 1 15 16H5a1.5 1.5 0 0 1-1.5-1.5v-8Z"/></svg>
+        <span>打开笔记目录</span>
+      </button>
+    </div>
+  </div>
+
+  <!-- 圈选截图大图查看 -->
+  <div id="lightbox" class="lightbox" hidden>
+    <div class="lightbox-inner">
+      <img id="lightbox-img" alt="圈选区域放大图">
+      <button type="button" id="lightbox-close" class="lightbox-close" aria-label="关闭">×</button>
+    </div>
+  </div>
+
+  <!-- 拖入 PDF 遮罩 -->
+  <div id="drop-overlay" class="drop-overlay" hidden>
+    <div class="drop-card">
+      <svg viewBox="0 0 48 48" aria-hidden="true"><circle cx="24" cy="24" r="16" fill="none" stroke="currentColor" stroke-width="2.8" stroke-dasharray="84 14"/><path d="M24 16v14m0-14-5 5m5-5 5 5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <p>松手即可打开这本 PDF</p>
+    </div>
+  </div>
+
+  <input type="file" id="file-input" accept="application/pdf,.pdf" hidden>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+  <script type="module" src="page.js"></script>
+</body>
 </html>

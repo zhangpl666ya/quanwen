@@ -21,6 +21,9 @@ interface View {
   anchors: AnchorRef[]; ling: 'absent' | 'idle' | 'working';
   error: { summary: string } | null; overflow: { bytes: number; max: number } | null;
 }
+export type PdfMode = 'ask' | 'mine' | 'erase' | 'select';
+export interface OutlineNode { title: string; page: number | null; items: OutlineNode[] }
+
 interface Host {
   t(key: string, vars?: Record<string, string | number>): string;
   point(anchor: Anchor, opts?: { audience?: 'ling' | 'self'; note?: string }): Promise<{ id: string } | null>;
@@ -28,6 +31,13 @@ interface Host {
   mine(page: number, inner: Inner): AnchorRef[];
   erase(ids: string[]): AnchorRef[];
   store: { get(key: string): Promise<unknown>; put(key: string, value: unknown): Promise<unknown> };
+  onPageChange?(page: number, total: number): void;
+  onModeChange?(mode: PdfMode): void;
+  onTagClick?(id: string): void;
+  onTocToggle?(): void;
+  onUndo?(): void;
+  onRedo?(): void;
+  onOpen?(info: { numPages: number; outline: OutlineNode[] }): void;
 }
 
 // pdf.js 用到时才载入（书桌启动不背它）；附带的 CMap（中文 PDF 要）、标准字体、解码器由构建放在 out/shell/pdfjs/
@@ -46,10 +56,15 @@ interface Slot {
 }
 const SVG = 'http://www.w3.org/2000/svg';
 const ICONS = {
+  toc: 'M3.5 5.5h13M3.5 10h9M3.5 14.5h11',
   ask: 'M10 3.5c4 0 7 2.6 7 6s-3 6-7 6c-.8 0-1.600-.1-2.300-.3L4 16.500l.9-2.900C3.700 12.500 3 11.100 3 9.500c0-3.400 3-6 7-6ZM8.300 8a1.800 1.800 0 1 1 2.600 1.600c-.6.3-.9.600-.9 1.100M10 12.600v.1',
   mine: 'M4 16l.8-3.400L13.200 4.200a1.600 1.600 0 0 1 2.300 0l.3.3a1.600 1.600 0 0 1 0 2.300L7.400 15.200 4 16ZM11.800 5.600l2.600 2.600',
   erase: 'M8 16.500 3.700 12.200a1.500 1.500 0 0 1 0-2.100l6-6a1.500 1.500 0 0 1 2.100 0l4.200 4.200a1.500 1.500 0 0 1 0 2.100L9.900 16.500H8ZM6.800 7l6.200 6.200M9.900 16.500H17',
   select: 'M7 3.500c1.500 0 3 .5 3 2v9c0 1.500-1.500 2-3 2M13 3.500c-1.500 0-3 .5-3 2M10 14.500c0 1.500 1.500 2 3 2M8 10h4',
+  undo: 'M7.5 5 4 8.5 7.5 12M4.5 8.5h7a3.5 3.5 0 0 1 0 7H9',
+  redo: 'M12.5 5 16 8.5 12.5 12M15.5 8.5h-7a3.5 3.5 0 0 0 0 7H11',
+  prev: 'M12 5.5 7.5 10l4.5 4.5',
+  next: 'M8 5.5 12.5 10 8 14.5',
 };
 import { simplify, MAX_POINTS } from './stroke';
 const pct = (v: number) => Math.round(v * 100);
@@ -68,7 +83,16 @@ export function activate(host: Host) {
   let shown: Bytes | null = null;
   let slots: Slot[] = [];
   let zoom = 1;
-  let mode: 'ask' | 'mine' | 'erase' | 'select' = 'select';
+  let mode: PdfMode = 'select';
+  let lastReportedPage = 0;
+  let lastReportedTotal = 0;
+  let pageInput: HTMLInputElement | null = null;
+  let pageTotalEl: HTMLSpanElement | null = null;
+  let prevBtn: HTMLButtonElement | null = null;
+  let nextBtn: HTMLButtonElement | null = null;
+  let undoBtn: HTMLButtonElement | null = null;
+  let redoBtn: HTMLButtonElement | null = null;
+  let tocBtn: HTMLButtonElement | null = null;
   let io: IntersectionObserver | null = null;
   let ro: ResizeObserver | null = null;
   const near = new Set<Slot>();
@@ -319,13 +343,22 @@ export function activate(host: Host) {
     return [inner.x, inner.y, inner.x, inner.y];
   };
 
-  function tag(s: Slot, x: number, y: number, label: string, cls: string, title?: string) {
+  function tag(s: Slot, x: number, y: number, label: string, cls: string, id?: string, title?: string) {
     const d = document.createElement('div');
-    d.className = `pdf-tag ${cls}${x > 0.82 ? ' is-left' : ''}`; // 太靠右：挪到记号上方、右边对齐，不出页面
+    d.className = `pdf-tag ${cls}${x > 0.82 ? ' is-left' : ''}${id && host.onTagClick ? ' is-clickable' : ''}`;
     d.style.left = `${pct(x)}%`;
     d.style.top = `${pct(y)}%`;
     d.textContent = label;
     if (title) d.title = title;
+    if (id && host.onTagClick) {
+      d.dataset.id = id;
+      d.addEventListener('pointerdown', e => { if (mode !== 'erase') e.stopPropagation(); });
+      d.addEventListener('click', e => {
+        if (mode === 'erase') return;
+        e.stopPropagation();
+        host.onTagClick?.(id);
+      });
+    }
     s.tags.append(d);
   }
 
@@ -344,7 +377,7 @@ export function activate(host: Host) {
         if (node && r.note) { const tt = document.createElementNS(SVG, 'title'); tt.textContent = r.note; node.append(tt); }
         // 标签挂在记号的右上角外面，不压住记号里、记号上面的字
         const [, y0, x1] = boxOf(inner);
-        if (r.tag) tag(s, x1, y0, r.tag, clsOf(r));
+        if (r.tag) tag(s, x1, y0, r.tag, clsOf(r), r.id, r.note ? `#${r.tag} ${r.note}（点击定位到问答）` : undefined);
       } else if (a.kind === 'text') {
         const q = String(a.quote ?? '');
         const hit = quoteBoxes.get(q);
@@ -354,7 +387,7 @@ export function activate(host: Host) {
           const node = shape(s.svg, { kind: 'region', x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, `${clsOf(r)} is-text`);
           if (node) node.dataset.q = q;
         }
-        if (r.tag) tag(s, hit.boxes[0][2], hit.boxes[0][1], r.tag, clsOf(r));
+        if (r.tag) tag(s, hit.boxes[0][2], hit.boxes[0][1], r.tag, clsOf(r), r.id, r.note ? `#${r.tag} ${r.note}（点击定位到问答）` : undefined);
       }
     }
     flashIn(s);
@@ -448,12 +481,13 @@ export function activate(host: Host) {
     paintMarks(d.s);
   }
 
-  function setMode(m: typeof mode) {
+  function setMode(m: PdfMode) {
     mode = m;
     root?.classList.toggle('is-draw', m !== 'select');
     root?.classList.toggle('is-erase', m === 'erase');
     for (const b of bar?.querySelectorAll<HTMLButtonElement>('[data-mode]') ?? []) { b.classList.toggle('is-on', b.dataset.mode === m); b.setAttribute('aria-pressed', String(b.dataset.mode === m)); }
     wideHint();
+    host.onModeChange?.(m);
   }
   const zoomLabel = () => { const z = bar?.querySelector('.pdf-zoom-n'); if (z) z.textContent = `${Math.round(zoom * 100)}%`; wideHint(); };
   const paneOf = () => (el?.closest('.dt-doc') as HTMLElement | null) ?? null;
@@ -557,44 +591,154 @@ export function activate(host: Host) {
     zoomAt(to, wheelAt.x, wheelAt.y);
   }
 
+  function goToPage(n: number, smooth = true) {
+    if (!slots.length) return;
+    const clamped = Math.min(slots.length, Math.max(1, Math.floor(n)));
+    const s = slots[clamped - 1];
+    const pane = paneOf();
+    if (!pane || !s) return;
+    const r = s.el.getBoundingClientRect();
+    const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    pane.scrollTo({ top: pane.scrollTop + r.top - eyeLine(), behavior: smooth && !reduce ? 'smooth' : 'auto' });
+  }
+
   function makeBar() {
     const b = document.createElement('div');
     b.className = 'pdf-bar';
+
+    const iconBtn = (icon: keyof typeof ICONS, title: string, cls: string, f: () => void) => {
+      const x = document.createElement('button');
+      x.type = 'button';
+      x.className = cls;
+      x.innerHTML = `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="${ICONS[icon]}"/></svg>`;
+      x.title = title;
+      x.setAttribute('aria-label', title);
+      x.addEventListener('click', f);
+      return x;
+    };
+
+    const group = document.createElement('div');
+    group.className = 'pdf-group';
+
+    if (host.onTocToggle) {
+      tocBtn = iconBtn('toc', t('pdf.toc'), 'bar-icon', () => host.onTocToggle?.());
+      group.append(tocBtn);
+      const sep0 = document.createElement('span'); sep0.className = 'bar-sep';
+      group.append(sep0);
+    }
+
     const seg = document.createElement('div');
     seg.className = 'seg-mini';
     for (const m of ['ask', 'mine', 'erase', 'select'] as const) {
       const x = document.createElement('button');
+      x.type = 'button';
       x.className = 'seg-btn';
       x.dataset.mode = m;
-      x.innerHTML = `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="${ICONS[m]}"/></svg>`;
-      x.append(t(`pdf.mode.${m}`));
+      x.innerHTML = `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="${ICONS[m]}"/></svg><span>${t(`pdf.mode.${m}`)}</span>`;
       x.title = t(`pdf.hint.${m}`);
       x.addEventListener('click', () => setMode(m));
       seg.append(x);
     }
-    const page = document.createElement('span');
-    page.className = 'pdf-pageno';
-    const zoomBox = document.createElement('span');
+    group.append(seg);
+
+    if (host.onUndo || host.onRedo) {
+      const sep1 = document.createElement('span'); sep1.className = 'bar-sep';
+      const hist = document.createElement('div'); hist.className = 'pdf-hist';
+      undoBtn = iconBtn('undo', t('pdf.undo'), 'bar-icon', () => host.onUndo?.());
+      redoBtn = iconBtn('redo', t('pdf.redo'), 'bar-icon', () => host.onRedo?.());
+      undoBtn.disabled = true;
+      redoBtn.disabled = true;
+      hist.append(undoBtn, redoBtn);
+      group.append(sep1, hist);
+    }
+
+    const sep2 = document.createElement('span'); sep2.className = 'bar-sep';
+    const pageWrap = document.createElement('div');
+    pageWrap.className = 'pdf-pageno';
+    prevBtn = iconBtn('prev', t('pdf.prev'), 'bar-icon bar-icon-sm', () => goToPage((atTop()?.n ?? 1) - 1));
+    nextBtn = iconBtn('next', t('pdf.next'), 'bar-icon bar-icon-sm', () => goToPage((atTop()?.n ?? 1) + 1));
+    pageInput = document.createElement('input');
+    pageInput.type = 'text';
+    pageInput.inputMode = 'numeric';
+    pageInput.className = 'pdf-page-input';
+    pageInput.title = t('pdf.jump');
+    pageInput.setAttribute('aria-label', t('pdf.jump'));
+    pageInput.addEventListener('focus', () => pageInput?.select());
+    pageInput.addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        const val = parseInt(pageInput!.value, 10);
+        if (Number.isFinite(val)) goToPage(val);
+        else pageNo();
+        pageInput!.blur();
+      } else if (e.key === 'Escape') {
+        pageNo();
+        pageInput!.blur();
+      }
+    });
+    pageInput.addEventListener('blur', () => pageNo());
+    pageTotalEl = document.createElement('span');
+    pageTotalEl.className = 'pdf-page-total';
+    pageWrap.append(prevBtn, pageInput, pageTotalEl, nextBtn);
+
+    const sep3 = document.createElement('span'); sep3.className = 'bar-sep';
+    const zoomBox = document.createElement('div');
     zoomBox.className = 'pdf-zoom';
-    const btn = (label: string, title: string, f: () => void) => { const x = document.createElement('button'); x.className = 'btn btn-quiet'; x.textContent = label; x.title = title; x.setAttribute('aria-label', title); x.addEventListener('click', f); return x; };
+    const btn = (label: string, title: string, f: () => void) => { const x = document.createElement('button'); x.type = 'button'; x.className = 'btn btn-quiet'; x.textContent = label; x.title = title; x.setAttribute('aria-label', title); x.addEventListener('click', f); return x; };
     const n = document.createElement('button');
+    n.type = 'button';
     n.className = 'btn btn-quiet pdf-zoom-n';
     n.title = t('pdf.zoom.fit');
     n.addEventListener('click', () => setZoom(1));
     zoomBox.append(btn('−', t('pdf.zoom.out'), () => setZoom(zoom / 1.25)), n, btn('+', t('pdf.zoom.in'), () => setZoom(zoom * 1.25)));
-    const group = document.createElement('div');
-    group.className = 'pdf-group';
-    group.append(seg, page, zoomBox);
+
+    group.append(sep2, pageWrap, sep3, zoomBox);
     b.append(group);
     return b;
   }
 
   /** 现在看到第几页（顶上那一页） */
   function pageNo() {
-    const pn = bar?.querySelector('.pdf-pageno');
-    if (!pn || !slots.length) { if (pn) pn.textContent = ''; return; }
+    if (!slots.length) {
+      if (pageInput) pageInput.value = '';
+      if (pageTotalEl) pageTotalEl.textContent = '';
+      if (prevBtn) prevBtn.disabled = true;
+      if (nextBtn) nextBtn.disabled = true;
+      return;
+    }
     const cur = atTop()!;
-    pn.textContent = t('pdf.pages', { n: cur.n, total: slots.length });
+    if (pageInput && document.activeElement !== pageInput) pageInput.value = String(cur.n);
+    if (pageTotalEl) pageTotalEl.textContent = `/ ${slots.length}`;
+    if (prevBtn) prevBtn.disabled = cur.n <= 1;
+    if (nextBtn) nextBtn.disabled = cur.n >= slots.length;
+    if (cur.n !== lastReportedPage || slots.length !== lastReportedTotal) {
+      lastReportedPage = cur.n;
+      lastReportedTotal = slots.length;
+      host.onPageChange?.(cur.n, slots.length);
+    }
+  }
+
+  async function resolveOutline(d: Pdfjs.PDFDocumentProxy): Promise<OutlineNode[]> {
+    const raw = await d.getOutline().catch(() => null);
+    if (!raw?.length) return [];
+    const pageOfDest = async (dest: unknown): Promise<number | null> => {
+      try {
+        const arr = typeof dest === 'string' ? await d.getDestination(dest) : Array.isArray(dest) ? dest : null;
+        if (!arr || !arr[0]) return null;
+        if (typeof arr[0] === 'number') return arr[0] + 1;
+        const idx = await d.getPageIndex(arr[0]);
+        return idx + 1;
+      } catch { return null; }
+    };
+    const walk = async (list: any[]): Promise<OutlineNode[]> => {
+      const out: OutlineNode[] = [];
+      for (const it of list) {
+        const page = it.dest ? await pageOfDest(it.dest) : null;
+        const items = it.items?.length ? await walk(it.items) : [];
+        out.push({ title: String(it.title ?? '').trim() || '未命名章节', page, items });
+      }
+      return out;
+    };
+    return walk(raw);
   }
 
   async function open(bytes: Bytes) {
@@ -660,6 +804,9 @@ export function activate(host: Host) {
     say(v?.peek ? t('pdf.peek', { label: v.peek.label }) : '');
     goPlace();
     pageNo();
+    if (host.onOpen) {
+      void resolveOutline(d).then(outline => { if (g === gen) host.onOpen?.({ numPages: d.numPages, outline }); });
+    }
     // 每页的真实大小（页和页可以不一样大）：在后台一页页取，取到了改占位
     void (async () => {
       for (const s of slots) {
@@ -865,6 +1012,30 @@ export function activate(host: Host) {
     },
     operations: {},
     anchors: { describe, look, reveal: (ref: AnchorRef) => void reveal(ref) },
+    goToPage,
+    setMode,
+    setZoom,
+    zoomBy: (factor: number) => setZoom(zoom * factor),
+    fitWidth: () => setZoom(1),
+    getPage: () => ({ page: atTop()?.n ?? 1, total: slots.length }),
+    setUndoState: (canUndo: boolean, canRedo: boolean) => {
+      if (undoBtn) undoBtn.disabled = !canUndo;
+      if (redoBtn) redoBtn.disabled = !canRedo;
+    },
+    setTocActive: (active: boolean) => {
+      tocBtn?.classList.toggle('is-on', active);
+      tocBtn?.setAttribute('aria-pressed', String(active));
+    },
+    resetPlace: () => {
+      if (saving) clearTimeout(saving);
+      saving = null;
+      place = null;
+      asked = null;
+      zoom = 1;
+      lastReportedPage = 0;
+      lastReportedTotal = 0;
+      zoomLabel();
+    },
     diff: {
       // PDF 不交候选（不改原件）：这里只是照契约给个数
       async count(base: Bytes, text: Bytes) { return { changes: base.byteLength === text.byteLength && base.every((b, i) => b === text[i]) ? 0 : 1, conflicts: 0 }; },
