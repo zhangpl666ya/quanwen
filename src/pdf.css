@@ -1,0 +1,46 @@
+/* PDF 查看器（pdf-tool.ts）：一页一张画布，上面叠 pdf.js 的文字层（透明的字，能选中）、指着的地方（SVG，0–1 坐标）、标签 */
+/* 横着走（段 7½）：放大后页面比这一栏宽，整个查看器跟着最宽的一页变宽，文稿那一层（.dt-doc）横竖都能滚；
+   页面窄于一栏时照旧居中（safe center：宽了就靠左，不往左边溢出到滚不到的地方）。
+   顶上工具条横着也贴住：宽度是看得见的那一栏（--pdf-col），left: 0 贴在窗格内容的左边（Chromium 的贴边范围不含窗格内边距）；窗格的左内边距（--pdf-left）宽的时候补在右边，由 pdf-tool.ts 量好写上；提示那一行也不超过这一栏，免得长报错把查看器撑宽 */
+.pdf-tool { width: max-content; min-width: 100%; }
+.pdf-tool.is-wide { padding-right: var(--pdf-left, 0); } /* 滚到最右，页面右边也留出和左边一样的空 */
+.pdf-tool.is-grab .pdf-pages { cursor: grab; }
+.pdf-tool.is-grab .textLayer, .pdf-tool.is-panning .textLayer { pointer-events: none; }
+.pdf-tool.is-panning .pdf-pages { cursor: grabbing; user-select: none; }
+.pdf-note { margin: var(--space-3) 0; color: var(--ink-3); font-size: var(--fs-sm); max-width: var(--pdf-col, none); }
+.pdf-note.is-error { color: var(--err); }
+.pdf-pages { display: flex; flex-direction: column; align-items: safe center; gap: var(--space-4); padding-bottom: var(--space-5); }
+.pdf-page.is-pointed, .pdf-page.is-flash { outline: 2px solid var(--mark-owner); outline-offset: 3px; }
+.pdf-page.is-flash { animation: q-flash var(--motion-slow) var(--ease-standard) 2; }
+.pw-step.is-flash, .pw-decide.is-flash { animation: q-flash var(--motion-slow) var(--ease-standard) 2; }
+.pdf-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.pdf-marks { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; z-index: 2; }
+.pdf-m.is-owner { stroke: var(--mark-owner); }
+.pdf-m.is-ling { stroke: var(--mark-ling); stroke-dasharray: 6 4; }
+.pdf-m.is-self { stroke: var(--mark-self); }
+.pdf-m.is-text { stroke: none; }
+.pdf-m.is-text.is-owner { fill: var(--mark-owner-soft); }
+.pdf-m.is-text.is-ling { fill: var(--mark-ling-soft); stroke: var(--mark-ling); stroke-width: 1; }
+.pdf-m.is-text.is-self { fill: var(--mark-self); fill-opacity: 0.25; }
+ellipse.pdf-m[data-dot] { fill: var(--mark-owner-soft); }
+ellipse.pdf-m[data-dot].is-ling { fill: var(--mark-ling-soft); }
+.pdf-m.is-pending { stroke-dasharray: 3 3; opacity: 0.8; }
+.pdf-m.is-stale { opacity: 0.4; stroke-dasharray: 1 3; }
+.pdf-m.is-flash { animation: pdf-flash var(--motion-slow) var(--ease-standard) 2; }
+@keyframes pdf-flash { 50% { stroke-width: 5; opacity: 0.55; } }
+.pdf-tags { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
+.pdf-tag.is-ling { background: var(--mark-ling); color: var(--mark-ling-on); }
+.pdf-tag.is-left { transform: translate(-100%, calc(-100% - 2px)); }
+.pdf-tag.is-self { background: var(--mark-self); color: var(--ink-on-accent); }
+.pdf-tool.is-draw .pdf-page { cursor: crosshair; touch-action: none; }
+.pdf-tool.is-draw .textLayer { pointer-events: none; }
+/* pdf.js 的文字层（照 pdfjs-dist 6.5.438 的 web/pdf_viewer.css 改写：颜色用 token） */
+.pdf-page .textLayer { position: absolute; text-align: initial; left: 0; top: 0; overflow: clip; opacity: 1; line-height: 1; letter-spacing: normal; word-spacing: normal; text-size-adjust: none; forced-color-adjust: none; transform-origin: 0 0; z-index: 1; --scale-round-x: 1px; --scale-round-y: 1px; --min-font-size: 1; --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size)); --min-font-size-inv: calc(1 / var(--min-font-size)); }
+.pdf-page .textLayer :is(span, br) { color: transparent; position: absolute; white-space: pre; cursor: text; transform-origin: 0% 0%; user-select: text; }
+.pdf-page .textLayer > :not(.markedContent), .pdf-page .textLayer .markedContent span:not(.markedContent) { z-index: 1; --font-height: 0; font-size: calc(var(--text-scale-factor) * var(--font-height)); --scale-x: 1; --rotate: 0deg; transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv)); }
+.pdf-page .textLayer .markedContent { display: contents; }
+.pdf-page .textLayer span[role="img"] { user-select: none; cursor: default; }
+.pdf-page .textLayer ::selection { background: var(--mark-owner-soft); color: transparent; }
+.pdf-page .textLayer br::selection { background: transparent; }
+.pdf-page .textLayer .endOfContent { display: block; position: absolute; inset: 100% 0 0; z-index: 0; cursor: default; user-select: none; }
+.pdf-page .textLayer.selecting .endOfContent { top: 0; }

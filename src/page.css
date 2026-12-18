@@ -1,0 +1,89 @@
+@import 'katex/dist/katex.min.css';
+@import './pdf.css';
+/* 红＝问 AI（朱批），蓝＝自己的标注（圆珠笔）。别处不用颜色。 */
+:root {
+  color-scheme: light;
+  --space-3: 8px; --space-4: 14px; --space-5: 16px; --space-6: 24px; --radius-s: 4px;
+  --fs-xs: 11px; --fs-sm: 13px; --font-num: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+  --desk: #dfe3e4; --surface-card: var(--desk); --surface-2: #fff; --line-1: #e3e6e7; --shadow-raise: none;
+  --ink-1: #1b2226; --ink-2: #4c565c; --ink-3: #6f7a80; --ink-on-accent: #fff; --err: #a3271a;
+  --mark-owner: #c8321f; --mark-owner-soft: #c8321f26; --mark-owner-on: #fff;
+  --mark-ling: #4c565c; --mark-ling-soft: #4c565c2e; --mark-ling-on: #fff; --mark-self: #2451a6;
+  --motion-slow: 400ms; --ease-standard: ease;
+  --lift: 0 1px 2px #1b222614, 0 6px 20px #1b22261f;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; height: 100vh; display: grid; grid-template-columns: minmax(0, 1fr) clamp(360px, 36%, 620px); background: var(--desk); color: var(--ink-1); font: 15px/1.8 'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', sans-serif; }
+.dt-doc, #list { scrollbar-width: thin; scrollbar-color: #1b222638 transparent; }
+button { font: inherit; color: inherit; border: 0; background: none; cursor: pointer; }
+button:focus-visible, textarea:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1px; }
+
+/* 书 */
+.dt-doc { overflow: auto; padding: 0 24px 24px; overflow-anchor: none; }
+.pdf-page { position: relative; flex: none; background: #fff; box-shadow: 0 1px 2px #1b222618, 0 4px 18px #1b222614; }
+.pdf-m { fill: none; stroke-width: var(--pen, 2px); stroke-linejoin: round; stroke-linecap: round; }
+ellipse.pdf-m.is-self[data-dot] { fill: var(--mark-self); }
+.pdf-tag { position: absolute; transform: translate(2px, -70%); min-width: 20px; padding: 0 6px; border-radius: 10px; font: 600 12px/20px var(--font-num); text-align: center; color: #fff; background: var(--mark-owner); white-space: nowrap; }
+.pdf-tool.is-erase .pdf-page { cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='22' height='22'%3E%3Ccircle cx='11' cy='11' r='9' fill='%23ffffffb0' stroke='%231b2226' stroke-width='1.500'/%3E%3C/svg%3E") 11 11, crosshair; }
+
+/* 浮在书上的工具条 */
+.pdf-bar { position: sticky; top: 12px; left: 0; z-index: 3; width: var(--pdf-col, auto); margin: 12px 0 16px; display: flex; justify-content: center; pointer-events: none; }
+.pdf-group { pointer-events: auto; display: flex; align-items: center; padding: 4px; border-radius: 12px; background: #fff; box-shadow: var(--lift); font-size: 13px; line-height: 20px; white-space: nowrap; }
+.seg-mini { display: flex; gap: 2px; }
+.seg-btn { display: flex; align-items: center; gap: 5px; height: 32px; padding: 0 11px 0 8px; border-radius: 8px; color: var(--ink-2); }
+.seg-btn svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.seg-btn:hover, .pdf-zoom .btn:hover { background: #eef1f1; }
+.seg-btn[data-mode="ask"] svg { color: var(--mark-owner); }
+.seg-btn[data-mode="mine"] svg { color: var(--mark-self); }
+.seg-btn.is-on, .seg-btn.is-on svg { background: var(--ink-1); color: #fff; }
+.seg-btn[data-mode="ask"].is-on, .seg-btn[data-mode="ask"].is-on svg { background: var(--mark-owner); color: #fff; }
+.seg-btn[data-mode="mine"].is-on, .seg-btn[data-mode="mine"].is-on svg { background: var(--mark-self); color: #fff; }
+.pdf-pageno { margin-left: 10px; padding: 0 6px 0 14px; border-left: 1px solid var(--line-1); color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.pdf-zoom { display: flex; align-items: center; color: var(--ink-2); }
+.pdf-zoom .btn { min-width: 28px; height: 32px; padding: 0 4px; border-radius: 8px; font-variant-numeric: tabular-nums; }
+.pdf-zoom .pdf-zoom-n { min-width: 46px; }
+
+/* 问答 */
+aside { position: relative; display: flex; flex-direction: column; min-height: 0; background: #fff; box-shadow: -1px 0 0 #1b222614; }
+#list { flex: 1; overflow: auto; padding: 24px 28px 0; }
+#empty { display: none; position: absolute; inset: 42% 0 auto; margin: 0; text-align: center; color: var(--ink-3); }
+#list:empty + #empty { display: block; }
+#warn { margin: 0; padding: 10px 28px; color: #fff; background: var(--err); font-size: 13px; }
+article { scroll-margin-top: 24px; padding-bottom: 28px; margin-bottom: 28px; border-bottom: 1px solid var(--line-1); overflow-wrap: anywhere; }
+article:last-child { border: 0; min-height: 100%; margin: 0; }
+.meta { display: flex; align-items: center; gap: 8px; color: var(--ink-3); font-size: 13px; line-height: 20px; }
+.meta span { min-width: 20px; padding: 0 6px; border-radius: 10px; background: var(--mark-owner); color: #fff; font: 600 12px/20px var(--font-num); text-align: center; }
+.meta button { margin-left: auto; padding: 2px 8px; border-radius: 6px; color: var(--ink-3); opacity: 0; }
+article:hover .meta button, .meta button:focus-visible { opacity: 1; }
+.meta button:hover { background: #eef1f1; color: var(--ink-1); }
+article h2 { margin: 8px 0 12px; font-size: 18px; line-height: 1.5; font-weight: 600; text-wrap: pretty; cursor: pointer; }
+article h2:hover { color: var(--mark-owner); }
+.answer > :first-child { margin-top: 0; }
+.answer p { margin: 0 0 12px; }
+.answer :is(h1, h2, h3, h4) { margin: 20px 0 6px; font-size: 15px; line-height: 1.6; font-weight: 600; color: inherit; cursor: auto; }
+.answer :is(ul, ol) { margin: 0 0 12px; padding-left: 22px; }
+.answer li { margin-bottom: 6px; }
+.answer li::marker { color: var(--ink-3); }
+.answer hr { border: 0; border-top: 1px solid var(--line-1); margin: 20px 0; }
+.answer table { border-collapse: collapse; display: block; overflow-x: auto; margin-bottom: 12px; }
+.answer :is(th, td) { padding: 4px 12px 4px 0; border-bottom: 1px solid var(--line-1); text-align: left; }
+.answer .katex { font-size: 1.1em; }
+.answer .katex-display { margin: 14px 0; overflow-x: auto; overflow-y: hidden; padding: 2px 0; }
+.answer .wait { color: var(--ink-3); animation: wait 1.6s ease-in-out infinite; }
+.answer .bad { color: var(--err); }
+@keyframes wait { 50% { opacity: 0.4; } }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+
+textarea { display: block; width: 100%; font: inherit; line-height: 1.6; color: inherit; border: 0; resize: none; background: none; }
+textarea::placeholder { color: var(--ink-3); }
+textarea:focus-visible { outline: 0; }
+#more { padding: 12px 20px 20px; }
+#more textarea { padding: 10px 14px; border-radius: 12px; background: #f0f2f3; box-shadow: inset 0 0 0 1px transparent; }
+#more textarea:focus { background: #fff; box-shadow: inset 0 0 0 1.5px var(--ink-1); }
+#ask { position: fixed; z-index: 10; width: 320px; padding: 12px 12px 10px 14px; border-radius: 14px; background: #fff; box-shadow: var(--lift), 0 0 0 1px #1b222614; }
+#ask div { display: flex; justify-content: flex-end; gap: 4px; margin-top: 6px; font-size: 13px; }
+#ask button { height: 30px; padding: 0 12px; border-radius: 8px; color: var(--ink-2); }
+#ask button:hover { background: #eef1f1; }
+#ask button:last-child { padding: 0 16px; background: var(--mark-owner); color: #fff; }
+#ask button:last-child:hover { background: #a92818; }

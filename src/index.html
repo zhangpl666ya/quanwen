@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>圈问</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="page.css">
+<main class="dt-doc"><div id="pdf"></div></main>
+<aside>
+  <p id="warn" hidden>刚才的标注没存上。关掉重开再画，先别接着画。</p>
+  <div id="list"></div>
+  <p id="empty">圈一处，问一句</p>
+  <form id="more"><textarea rows="2" placeholder="接着问，或者问正在看的这一页"></textarea></form>
+</aside>
+<form id="ask" hidden><textarea rows="2" placeholder="问什么？直接回车＝讲讲这里"></textarea><div><button type="button" id="cancel">取消</button><button>问</button></div></form>
+<script type="module" src="page.js"></script>
+</html>

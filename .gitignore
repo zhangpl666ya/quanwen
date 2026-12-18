@@ -1,0 +1,10 @@
+node_modules/
+dist/
+数据/
+.env
+.env.*
+*.log
+__pycache__/
+Thumbs.db
+Desktop.ini
+.DS_Store
