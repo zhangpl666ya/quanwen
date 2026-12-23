@@ -1617,7 +1617,7 @@ function applyNotes(n: Notes) {
   n.off.forEach(id => off.add(id));
   for (const c of unsaved) if (c.bookId === n.bookId) applyChange(c);
 
-  const mine = new Map(items.map(i => [i.id, i]));
+  const mine = new Map(items.map(i => [i.id, i])), last = listEl.lastElementChild;
   const next: Item[] = [];
   for (const got of n.items) {
     const old = mine.get(got.id);
@@ -1635,6 +1635,7 @@ function applyNotes(n: Notes) {
   }
   items = next;
   items.forEach((i, at) => { const el = cardOf(i.id); if (el && listEl.children[at] !== el) listEl.insertBefore(el, listEl.children[at] ?? null); });
+  if (listEl.lastElementChild !== last) follow = false; // 底下多出来的是外面加的，不是正在答的：人停在底部也别把他带走
   updateTagNumbers();
   syncRingButtons();
   updateFilterCounts();

@@ -7,7 +7,7 @@ import { closeBrowser, draw, home, openPage, root, start, until, uuid } from './
 
 after(closeBrowser);
 const slow = { QW_MOCK_DELAY: '120' };
-const readLog = h => fs.readFileSync(join(h.bookDir(), '记录.jsonl'), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l));
+const readLog = h => !fs.existsSync(join(h.bookDir(), '记录.jsonl')) ? [] : fs.readFileSync(join(h.bookDir(), '记录.jsonl'), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l));
 const readMarks = h => JSON.parse(fs.readFileSync(join(h.bookDir(), '标注.json'), 'utf8')).marks;
 const shot = (page, name) => process.env.QW_SHOTS && page.screenshot({ path: join(process.env.QW_SHOTS, `${name}.png`) });
 const ring = y => [[0.2, y], [0.5, y], [0.5, y + 0.08], [0.2, y + 0.08], [0.2, y]];
@@ -69,7 +69,7 @@ test('C3 在底部就跟着走；往上翻了不抢；点按钮接着跟', async
   const page = await openPage(t, s.url);
   const pos = () => page.evaluate(() => { const e = document.querySelector('#qa-scroll'); return { top: e.scrollTop, left: e.scrollHeight - e.scrollTop - e.clientHeight }; });
   await until(async () => (await pos()).left < 8);
-  await askMore(page, '[[长 6]] 讲讲');
+  await askMore(page, '[[长 16]] 讲讲');
   await page.waitForSelector('.answer.is-streaming pre');
   // 量的时候可能正好夹在“字长了”和“跟上了”之间，多量几次
   const following = async () => { for (let i = 0; i < 5; i++) { await until(async () => (await pos()).left < 8, 400, '没跟在底部'); await page.waitForTimeout(80); } };
@@ -84,9 +84,10 @@ test('C3 在底部就跟着走；往上翻了不抢；点按钮接着跟', async
   await shot(page, 'C3-往上翻了不抢');
   await page.click('#to-bottom');
   await following();
+  assert.equal(await page.locator('.answer.is-streaming').count(), 1, '量的时候要还在答，不然没测到跟随');
   await page.waitForSelector('#stop-btn', { state: 'hidden', timeout: 15000 });
   await page.locator('#qa-scroll').hover();
-  await page.mouse.wheel(0, -9000);
+  await page.mouse.wheel(0, -90000);
   await until(async () => (await pos()).top === 0);
   await askMore(page, '再问');
   await page.waitForTimeout(500);

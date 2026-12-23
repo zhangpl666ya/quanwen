@@ -124,9 +124,27 @@ test('窗口开着：AI 写入一秒内就地出现，不动滚动、不清正�
   const h = home(t), s = await start(t, h);
   for (let i = 0; i < 6; i++) await s.ask({ id: uuid(), q: `第 ${i} 问` });
   const page = await openPage(t, s.url);
-  await page.evaluate(() => { window.__same = true; document.querySelector('#qa-scroll').scrollTop = 300; });
+  await page.evaluate(() => { window.__same = true; });
+  // 看眼前那张卡片在屏上的位置：人停在底部、翻到中间，都不能动
+  const settle = async () => { let was; await until(async () => { const now = String(await scroll()); const same = now === was; was = now; if (!same) await page.waitForTimeout(150); return same; }); };
+  const scroll = () => page.evaluate(() => {
+    const box = document.querySelector('#qa-scroll').getBoundingClientRect();
+    const seen = [...document.querySelectorAll('.qa-item')].find(c => c.getBoundingClientRect().bottom > box.top + 1);
+    return [seen.dataset.id, Math.round(seen.getBoundingClientRect().top), document.querySelector('#doc-pane').scrollTop];
+  });
+  await settle();
+  const atBottom = await scroll();
+  const long = await qw(h, ['answer', '--page', '1', '--question', '人在底部时', '--text', '一段\n\n'.repeat(12), '--json']);
+  await page.locator(`.qa-item[data-id="${long.json.entry.id}"]`).waitFor({ state: 'attached', timeout: 1000 });
+  await page.waitForTimeout(200);
+  assert.deepEqual(await scroll(), atBottom, '人停在底部，被带走了');
+  await page.locator('.toast').getByRole('button', { name: '撤销' }).click();
+  await until(() => readLog(h).length === 6);
+  await page.locator('#qa-scroll').hover();
+  await page.mouse.wheel(0, -1200);
+  await page.waitForTimeout(200);
+  await settle();
   await page.fill('#more-text', '打了一半的字');
-  const scroll = () => page.evaluate(() => [document.querySelector('#qa-scroll').scrollTop, document.querySelector('#doc-pane').scrollTop]);
   const before = await scroll();
   const a = await qw(h, ['answer', '--page', '1', '--question', 'AI 的问题', '--text', 'AI 的**回答**', '--json']);
   const t0 = Date.now();
