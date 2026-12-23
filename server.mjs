@@ -26,17 +26,27 @@ fs.mkdirSync(data, { recursive: true });
 const safeName = name => name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 40).trim() || '未命名';
 
 /** 后台没有窗口：要选文件、要说出了什么事，在 Windows 上借系统自己的框（字走环境变量，不拼进命令） */
+const winScript = script => `[Console]::OutputEncoding = [Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $top = New-Object Windows.Forms.Form -Property @{ TopMost = $true }; ${script}`;
 const windows = (script, vars = {}) => {
   if (!isWin) return '';
-  return execFileSync('powershell.exe', ['-NoProfile', '-STA', '-Command',
-    `[Console]::OutputEncoding = [Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $top = New-Object Windows.Forms.Form -Property @{ TopMost = $true }; ${script}`],
+  return execFileSync('powershell.exe', ['-NoProfile', '-STA', '-Command', winScript(script)],
     { encoding: 'utf8', windowsHide: true, env: { ...process.env, ...vars } }).trim();
 };
 
-const pickPdf = promptText => windows(
-  "$d = New-Object Windows.Forms.OpenFileDialog -Property @{ Title = $env:QW_TEXT; Filter = 'PDF|*.pdf'; InitialDirectory = [Environment]::GetFolderPath('Desktop') }; if ($d.ShowDialog($top) -eq 'OK') { $d.FileName }",
-  { QW_TEXT: promptText }
-);
+/** 选文件的框开多久都行，服务照常干活（正在出的回答不停）。一次只开一个。QW_PICKER 可以换成别的脚本，测试用 */
+let picking = null;
+const pickPdf = promptText => picking ??= new Promise((done, fail) => {
+  const own = process.env.QW_PICKER;
+  const [cmd, args] = own ? [process.execPath, [own]] : ['powershell.exe', ['-NoProfile', '-STA', '-Command', winScript(
+    "$d = New-Object Windows.Forms.OpenFileDialog -Property @{ Title = $env:QW_TEXT; Filter = 'PDF|*.pdf'; InitialDirectory = [Environment]::GetFolderPath('Desktop') }; if ($d.ShowDialog($top) -eq 'OK') { $d.FileName }")]];
+  const p = spawn(cmd, args, { windowsHide: true, env: { ...process.env, QW_TEXT: promptText }, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '', err = '';
+  p.stdout.setEncoding('utf8').on('data', d => { out += d; });
+  p.stderr.setEncoding('utf8').on('data', d => { err = (err + d).slice(-300); });
+  p.on('error', e => fail(new Error(`选文件的框打不开：${e.message}`)));
+  p.on('close', code => (code ? fail(new Error(`选文件的框出错了：${err.trim() || code}`)) : done(out.trim())));
+}).finally(() => { picking = null; });
+const canPick = isWin || Boolean(process.env.QW_PICKER);
 
 const openFolder = targetDir => {
   if (!targetDir || !fs.existsSync(targetDir)) return false;
@@ -101,17 +111,14 @@ if (process.env.QW_MODEL) settings.model = process.env.QW_MODEL;
 if (process.env.QW_EFFORT) settings.effort = process.env.QW_EFFORT;
 
 function saveSettings(patch) {
-  const prevModel = settings.model;
-  const prevEffort = settings.effort;
-  if (typeof patch.model === 'string' && ALLOWED_MODELS.has(patch.model)) settings.model = patch.model;
-  if (typeof patch.effort === 'string' && ALLOWED_EFFORTS.has(patch.effort)) settings.effort = patch.effort;
-  if (typeof patch.theme === 'string' && ALLOWED_THEMES.has(patch.theme)) settings.theme = patch.theme;
-  if (typeof patch.pdfInvert === 'boolean') settings.pdfInvert = patch.pdfInvert;
-  writeJsonAtomic(settingsFile, settings);
-  if ((settings.model !== prevModel || settings.effort !== prevEffort) && !turn) {
-    drop('已切换模型');
-    if (book) claude();
-  }
+  const next = { ...settings };
+  if (typeof patch.model === 'string' && ALLOWED_MODELS.has(patch.model)) next.model = patch.model;
+  if (typeof patch.effort === 'string' && ALLOWED_EFFORTS.has(patch.effort)) next.effort = patch.effort;
+  if (typeof patch.theme === 'string' && ALLOWED_THEMES.has(patch.theme)) next.theme = patch.theme;
+  if (typeof patch.pdfInvert === 'boolean') next.pdfInvert = patch.pdfInvert;
+  writeJsonAtomic(settingsFile, next); // 没写成就抛错，设置保持原样
+  settings = next;
+  if (book && !turn) claude(); // 正在答的让它用原来的模型答完，下一问再换
 }
 
 // ── 书目与持久化 ──
@@ -120,6 +127,7 @@ let book = null;
 let cc = null, turn = null, look = null, stops = 0;
 /** 删掉的编号：还在路上的回答回来了也不再存 */
 const gone = new Set();
+const deleted = new Map();
 let startNotice = '';
 
 function listRecent() {
@@ -221,15 +229,31 @@ setInterval(() => {
 function deleteItem(id) {
   if (!book) return false;
   gone.add(id);
+  const at = book.items.findIndex(i => i.id === id), item = book.items[at];
+  const crop = item && hasCrop(book.dir, id) ? fs.readFileSync(cropPath(book.dir, id)) : null;
   if (turn?.itemId === id) { stops++; drop('已停止生成'); }
-  return removeItem(book, id);
+  const hidden = book.drawn.off.includes(id);
+  if (!removeItem(book, id)) return false;
+  if (item) deleted.set(id, { bookId: book.id, item, at, crop, hidden });
+  return true;
+}
+/** 撤销删除：放回原来的位置，圈图也放回去。只在这次开着的时候有效 */
+function restoreItem(id) {
+  const was = deleted.get(id);
+  if (!was || was.bookId !== book?.id) return false;
+  if (was.crop) fs.writeFileSync(cropPath(book.dir, id), was.crop);
+  putItem(book, was.item, was.at);
+  if (was.hidden) changeMarks(book, { hide: [id] });
+  deleted.delete(id);
+  gone.delete(id);
+  return true;
 }
 
 // 启动时决定初始 PDF
 let initialPdf = process.argv[2] ? resolve(process.argv[2]) : readJson(lastFile, {}).pdf;
 if (!initialPdf || !fs.existsSync(initialPdf)) {
   if (isWin && !process.env.QW_NO_DIALOG) {
-    initialPdf = pickPdf(initialPdf
+    initialPdf = await pickPdf(initialPdf
       ? `圈问：《${basename(initialPdf, extname(initialPdf)).slice(0, 20)}》不在原来的地方了，选一下它在哪`
       : '圈问：选一个 PDF');
     if (!initialPdf) process.exit(0);
@@ -260,10 +284,14 @@ const mockClaude = process.env.QW_MOCK_CLAUDE === '1';
 const claudeExe = mockClaude ? 'mock' : findClaudeExe();
 const childEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^CLAUDE(CODE|_CODE)/.test(k)));
 
+/** 现在这个进程是不是照现在的书和设置起的 */
+const fits = me => me.model === settings.model && me.effort === settings.effort && me.dir === book?.dir;
 function claude() {
   if (!book) return null;
+  if (cc && !turn && !fits(cc)) drop('换了设置');
+  const how = { used: false, model: settings.model, effort: settings.effort, dir: book.dir };
   if (mockClaude) {
-    if (!cc) cc = { mock: true, used: false, p: { kill() {} } };
+    if (!cc) cc = { ...how, mock: true, p: { kill() {} } };
     return cc;
   }
   if (!claudeExe) return null;
@@ -277,7 +305,7 @@ function claude() {
     '--no-session-persistence', '--model', settings.model, '--effort', settings.effort,
     '--system-prompt', PROMPT,
   ], { cwd: book.dir, env: childEnv, windowsHide: true });
-  const me = cc = { p, used: false };
+  const me = cc = { ...how, p };
   let err = '';
   p.stderr.on('data', d => { err = (err + d).slice(-800); });
   p.stdin.on('error', () => {});
@@ -287,7 +315,7 @@ function claude() {
     if (m.type === 'stream_event' && m.event.delta?.type === 'text_delta') turn.text(m.event.delta.text);
     if (m.type === 'result') turn.end(m.is_error ? `Claude 没答成：${m.result ?? m.subtype}` : null);
   });
-  const gone = why => { if (cc !== me) return; cc = null; turn?.end(why); };
+  const gone = why => { if (cc !== me) return; cc = null; if (me.used) tellPages({ type: 'fresh' }); turn?.end(why); };
   p.on('error', e => gone(`Claude Code 起不来：${e.message}`));
   p.on('exit', code => gone(`Claude Code 退出了（${code}）${err ? '：' + err : ''}`));
   return me;
@@ -297,6 +325,7 @@ function drop(why) {
   const old = cc;
   cc = null;
   try { old?.p?.kill(); } catch { /* ignore */ }
+  if (old?.used) tellPages({ type: 'fresh' }); // 新的没看过前面的图，下一问要重新带上
   turn?.end(why);
 }
 
@@ -356,7 +385,8 @@ async function runMockStream(item, where) {
     `可以用一小段 Python 数值验证一下（针对「${item.q}」，位置：${where}）：\n\n`,
     "```python\nimport math\nx0, dx = 1.0, 0.01\napprox = math.sin(x0) + math.cos(x0) * dx\nprint(abs(math.sin(x0 + dx) - approx))\n```\n",
   ];
-  for (const [i, c] of chunks.entries()) {
+  const times = Number(/\[\[长 (\d+)\]\]/.exec(item.q)?.[1] ?? 1); // 量性能用：同一段讲很多遍
+  for (const [i, c] of Array.from({ length: times }, () => chunks).flat().entries()) {
     if (turn !== mine) return;
     if (item.q.includes('[[答到一半出错]]') && i === 3) return mine.end('假回答：答到一半出错');
     if (item.q.includes('[[没有回答]]')) return mine.end('假回答：没有回答');
@@ -371,7 +401,7 @@ async function answer(res, { item, where, images = [], crop, lookId, bookId }, f
   if (!book || (bookId && bookId !== book.id)) { say({ error: book ? '书已经切换了' : '请先打开一本 PDF' }); return void res.end(); }
   if (!cropPath(book.dir, String(item?.id ?? ''))) { say({ error: '提问缺少编号' }); return void res.end(); }
   const curBook = book;
-  let a = '';
+  let a = '', me = null;
   const finish = error => {
     if (!error && !a.trim()) error = 'Claude 没有给出回答';
     if (error) say({ error });
@@ -382,7 +412,7 @@ async function answer(res, { item, where, images = [], crop, lookId, bookId }, f
       // 重答没答完就留着原来那条；头一次问的，问到一半也存（问题和圈都在），标上没答完
       const { partial, ...old } = curBook.items.find(x => x.id === item.id) ?? {};
       if (error && old.a?.trim()) return say({ kept: true });
-      const done = { ...old, ...item, a, at: new Date().toISOString(), ...(error ? { partial: true } : {}) };
+      const done = { ...old, ...item, a, at: new Date().toISOString(), ...(me ? { model: me.model } : {}), ...(error ? { partial: true } : {}) };
       if (crop) fs.writeFileSync(cropPath(curBook.dir, done.id), Buffer.from(crop, 'base64'));
       putItem(curBook, done);
       if (book === curBook) tellPages({ type: 'notes' }, from);
@@ -401,7 +431,7 @@ async function answer(res, { item, where, images = [], crop, lookId, bookId }, f
   await ahead?.done;
   if (stop !== stops) { say({ fresh: true }); return finish('已停止生成'); } // 这次带来的图没送出去
   if (turn) drop('已停止生成'); // 等预读的时候又来了一问：后来的算数
-  const me = claude();
+  me = claude();
   if (!me) say({ fresh: true });
   if (!me) return finish('没找到本机已登录的 Claude Code（claude 命令）。请先安装并登录 Claude Code，或在环境变量 QW_CLAUDE 中指定路径。');
   if (ahead && ahead.me !== me) images = [...ahead.images, ...images];
@@ -411,6 +441,7 @@ async function answer(res, { item, where, images = [], crop, lookId, bookId }, f
     text(t) { a += t; say({ text: t }); },
     end(error) {
       turn = null;
+      if (cc && !fits(cc)) drop('换了设置');
       finish(error);
       if (book === curBook) claude();
     },
@@ -432,7 +463,7 @@ function getStatePayload() {
     settings,
     recent,
     claudeAvailable: Boolean(claudeExe || mockClaude),
-    canPickFile: isWin,
+    canPickFile: canPick,
   };
   if (!book) return { ...base, rev, bookId: null, title: '', pdfPath: '', place: null, items: [], marks: [], off: [], notices: startNotice ? [startNotice] : [] };
   return { ...base, title: book.title, pdfPath: book.pdf, place: place(book), ...notesOf(book) };
@@ -598,6 +629,7 @@ const server = createServer(async (req, res) => {
     }
     if (at === 'POST /settings') {
       saveSettings(await bodyJson(req));
+      tellPages({ type: 'settings', settings }, from);
       return sendJson(res, { settings });
     }
     if (at === 'POST /stop') {
@@ -634,9 +666,15 @@ const server = createServer(async (req, res) => {
       changed();
       return ok();
     }
+    if (req.method === 'POST' && /^\/items\/[^/]+\/restore$/.test(pathname)) {
+      if (!restoreItem(decodeURIComponent(pathname.split('/')[2]))) return void res.writeHead(404).end();
+      changed();
+      return ok();
+    }
     if (at === 'POST /open-book') {
-      if (!isWin) return sendJson(res, { unsupported: true });
-      const chosen = pickPdf('圈问：选一个 PDF');
+      if (!canPick) return sendJson(res, { unsupported: true });
+      if (picking) return sendJson(res, { error: '选文件的框已经开着了，在任务栏里找一下' }, 409);
+      const chosen = await pickPdf('圈问：选一个 PDF');
       if (!chosen) return sendJson(res, { cancelled: true });
       loadBook(chosen);
       tellPages({ type: 'book' }, from);
@@ -650,10 +688,12 @@ const server = createServer(async (req, res) => {
         const dirPath = join(data, safeId);
         const meta = readJson(join(dirPath, '书.json'), null);
         target = meta?.pdf ?? (fs.existsSync(join(dirPath, '原书.pdf')) ? join(dirPath, '原书.pdf') : '');
-        if ((!target || !fs.existsSync(target)) && isWin) {
-          target = pickPdf(`圈问：《${(meta?.title ?? safeId).slice(0, 20)}》不在原来的地方了，选一下它在哪`);
+        if ((!target || !fs.existsSync(target)) && canPick) {
+          if (picking) return sendJson(res, { error: '选文件的框已经开着了，在任务栏里找一下' }, 409);
+          target = await pickPdf(`圈问：《${(meta?.title ?? safeId).slice(0, 20)}》不在原来的地方了，选一下它在哪`);
         }
       }
+      if (target === '') return sendJson(res, { cancelled: true });
       if (!target || !fs.existsSync(target)) {
         return sendJson(res, { error: '找不到这本 PDF，可能已被移动或删除' }, 404);
       }

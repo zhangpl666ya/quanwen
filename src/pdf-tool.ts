@@ -29,7 +29,8 @@ interface Host {
   point(anchor: Anchor, opts?: { audience?: 'ling' | 'self'; note?: string }): Promise<{ id: string } | null>;
   /** 标注笔画完一笔 / 橡皮碰到几处：记下来，马上交回新的一份记号（要同步，不然会闪一下） */
   mine(page: number, inner: Inner): AnchorRef[];
-  erase(ids: string[]): AnchorRef[];
+  /** gesture：橡皮从按下到抬起是同一个号，撤销时算一步 */
+  erase(ids: string[], gesture: number): AnchorRef[];
   store: { get(key: string): Promise<unknown>; put(key: string, value: unknown): Promise<unknown> };
   onPageChange?(page: number, total: number): void;
   onModeChange?(mode: PdfMode): void;
@@ -111,7 +112,13 @@ export function activate(host: Host) {
   const save = () => { if (saving) clearTimeout(saving); saving = null; if (place) void host.store.put('place', place).catch(e => console.error('PDF 查看器', e)); };
   /** 看的是哪一条线：工具条下沿再往下一点（同 pageNo） */
   const eyeLine = () => (bar?.getBoundingClientRect().bottom ?? 0) + 8;
-  const atTop = () => { const y = eyeLine(); return slots.find(s => s.el.getBoundingClientRect().bottom > y) ?? slots.at(-1); };
+  const atTop = () => {
+    // 页从上到下排好的：折半找，几百页的书滚动时不用一页页量
+    const y = eyeLine();
+    let lo = 0, hi = slots.length - 1;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (slots[mid].el.getBoundingClientRect().bottom > y) hi = mid; else lo = mid + 1; }
+    return slots[lo];
+  };
   function notePlace() {
     // 换走文件时页面先撤下来，滚动条会跳回 0：那不是主人翻的
     if (resizing || !root?.isConnected || !slots.length || !el?.clientHeight || v?.peek) return;
@@ -430,6 +437,7 @@ export function activate(host: Host) {
   };
 
   // ── 橡皮：碰到哪个记号就擦哪个（自己的标注、问过的圈都行） ──
+  let gesture = 0;
   let rubbing: { s: Slot; at: [number, number] } | null = null;
   function touched(s: Slot, x: number, y: number): string[] {
     const W = s.el.clientWidth, H = s.el.clientHeight, reach = 9, px = x * W, py = y * H;
@@ -453,7 +461,7 @@ export function activate(host: Host) {
     const ids = new Set<string>();
     for (let i = 1; i <= n; i++) for (const id of touched(s, at[0] + ((to[0] - at[0]) * i) / n, at[1] + ((to[1] - at[1]) * i) / n)) ids.add(id);
     rubbing!.at = to;
-    if (ids.size && v) { v = { ...v, anchors: host.erase([...ids]) }; paintAll(); }
+    if (ids.size && v) { v = { ...v, anchors: host.erase([...ids], gesture) }; paintAll(); }
   }
 
   function onDown(e: PointerEvent) {
@@ -464,7 +472,7 @@ export function activate(host: Host) {
     e.preventDefault();
     s.el.setPointerCapture(e.pointerId);
     const p = posIn(s, e);
-    if (mode === 'erase') { rubbing = { s, at: p }; rub(p); return; }
+    if (mode === 'erase') { gesture++; rubbing = { s, at: p }; rub(p); return; }
     drawing = { s, start: p, pts: [p], node: null, moved: false };
   }
   function onMove(e: PointerEvent) {
@@ -793,12 +801,14 @@ export function activate(host: Host) {
     if (g !== gen) return;
     io = new IntersectionObserver(es => {
       for (const e of es) {
-        const s = slots.find(x => x.el === e.target);
-        if (!s) continue;
+        const s = slots[Number((e.target as HTMLElement).dataset.page) - 1];
+        if (s?.el !== e.target) continue;
         if (e.isIntersecting) { near.add(s); void draw(s); } else { near.delete(s); drop(s); }
       }
       pageNo();
     }, { rootMargin: '150% 0px' });
+    // 先在外面摆好再一次放上去：边放边量栏宽，每放一页都要把前面的全部重排，500 页要卡 80 多毫秒
+    const all = document.createDocumentFragment();
     for (let n = 1; n <= d.numPages; n++) {
       const el2 = document.createElement('div');
       el2.className = 'pdf-page';
@@ -815,9 +825,10 @@ export function activate(host: Host) {
       const s: Slot = { n, w: first.width, h: first.height, el: el2, text, svg, tags, canvas: null, drawn: 0, task: null, layer: null };
       size(s);
       slots.push(s);
-      pagesEl!.append(el2);
-      io.observe(el2);
+      all.append(el2);
     }
+    pagesEl!.append(all);
+    for (const s of slots) io.observe(s.el);
     say(v?.peek ? t('pdf.peek', { label: v.peek.label }) : '');
     goPlace();
     pageNo();

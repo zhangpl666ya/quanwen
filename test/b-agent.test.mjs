@@ -112,6 +112,17 @@ test('连接文件：开着就有，退出就删；残留的旧文件认得出�
   assert.ok(!fs.existsSync(link(h)));
 });
 
+test('书还没加载完就关掉窗口，服务也会退', async t => {
+  const h = home(t), s = await start(t, h, { env: { QW_KEEP_ALIVE: '', QW_QUIT_MS: '200' } });
+  const page = await openPage(t, (await start(t, home(t))).url); // 借一个窗口，头一次去 s 就卡在加载里
+  await page.route('**/book*', () => {}); // 一直加载不完
+  const loading = page.waitForRequest(r => r.url().includes('/book'));
+  await page.goto(s.url); await loading;
+  await page.waitForTimeout(300);
+  await page.close();
+  await until(() => s.proc.exitCode !== null, 6000, '窗口关了服务没退');
+});
+
 test('钥匙不会从命令行漏出来', async t => {
   const h = home(t), s = await start(t, h);
   await openPage(t, s.url);
@@ -124,22 +135,40 @@ test('窗口开着：AI 写入一秒内就地出现，不动滚动、不清正�
   const h = home(t), s = await start(t, h);
   for (let i = 0; i < 6; i++) await s.ask({ id: uuid(), q: `第 ${i} 问` });
   const page = await openPage(t, s.url);
-  await page.evaluate(() => { window.__same = true; document.querySelector('#qa-scroll').scrollTop = 300; });
+  await page.evaluate(() => { window.__same = true; });
+  // 看眼前那张卡片在屏上的位置：人停在底部、翻到中间，都不能动
+  const settle = async () => { let was; await until(async () => { const now = String(await scroll()); const same = now === was; was = now; if (!same) await page.waitForTimeout(150); return same; }); };
+  const scroll = () => page.evaluate(() => {
+    const box = document.querySelector('#qa-scroll').getBoundingClientRect();
+    const seen = [...document.querySelectorAll('.qa-item')].find(c => c.getBoundingClientRect().bottom > box.top + 1);
+    return [seen.dataset.id, Math.round(seen.getBoundingClientRect().top), document.querySelector('#doc-pane').scrollTop];
+  });
+  await settle();
+  const atBottom = await scroll();
+  const long = await qw(h, ['answer', '--page', '1', '--question', '人在底部时', '--text', '一段\n\n'.repeat(12), '--json']);
+  await page.locator(`.qa-item[data-id="${long.json.entry.id}"]`).waitFor({ state: 'attached', timeout: 1000 });
+  await page.waitForTimeout(200);
+  assert.deepEqual(await scroll(), atBottom, '人停在底部，被带走了');
+  await page.locator('.toast').getByRole('button', { name: '撤销' }).click();
+  await until(() => readLog(h).length === 6);
+  await page.locator('#qa-scroll').hover();
+  await page.mouse.wheel(0, -1200);
+  await page.waitForTimeout(200);
+  await settle();
   await page.fill('#more-text', '打了一半的字');
-  const scroll = () => page.evaluate(() => [document.querySelector('#qa-scroll').scrollTop, document.querySelector('#doc-pane').scrollTop]);
   const before = await scroll();
   const a = await qw(h, ['answer', '--page', '1', '--question', 'AI 的问题', '--text', 'AI 的**回答**', '--json']);
   const t0 = Date.now();
   const card = page.locator(`.qa-item[data-id="${a.json.entry.id}"]`);
   await card.waitFor({ state: 'attached', timeout: 1000 });
   assert.ok(Date.now() - t0 < 1000);
-  assert.match(await card.locator('.meta-ai').innerText(), /AI 加的/);
+  assert.match(await card.locator('.meta-ai').textContent(), /AI 加的/);
   assert.deepEqual(await scroll(), before);
   assert.equal(await page.inputValue('#more-text'), '打了一半的字');
   assert.equal(await page.evaluate(() => window.__same), true);
   await page.locator('.toast').getByRole('button', { name: '撤销' }).click();
   await until(() => readLog(h).length === 6);
-  assert.equal(await card.count(), 0);
+  await until(async () => await card.count() === 0, 1000, '撤销后卡片还在');
 
   const m = await qw(h, ['mark', '--page', '1', '--quote', lineOf(1, 3).slice(0, 30), '--note', '这句是关键', '--json']);
   assert.equal(m.json.found, true, m.out);
@@ -148,7 +177,7 @@ test('窗口开着：AI 写入一秒内就地出现，不动滚动、不清正�
   assert.equal(await page.locator('#ai-note-text').innerText(), '这句是关键');
   await page.click('#ai-note-undo');
   await until(() => readMarks(h).length === 0);
-  assert.equal(await tag.count(), 0);
+  await until(async () => await tag.count() === 0, 1000, '撤掉后标签还在');
   const miss = await qw(h, ['mark', '--page', '2', '--quote', lineOf(1, 3), '--json']);
   assert.equal(miss.code, 1); assert.match(miss.json.error, /没有这句原文/);
   assert.equal(readMarks(h).length, 0);
