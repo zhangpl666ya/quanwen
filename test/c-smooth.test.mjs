@@ -194,7 +194,8 @@ test('C6 侧栏没开不重建标记列表；开着只改变了的行', async t 
 
 test('C7 回答进行中切换模型：说明下一问起用，下一问真的用新的', async t => {
   const h = home(t), s = await start(t, h, { env: slow }), page = await openPage(t, s.url);
-  await askMore(page, '第一问');
+  // 答得久一点，慢机器上也赶得及在答完之前切换
+  await askMore(page, '[[长 5]] 第一问');
   await page.waitForSelector('.answer.is-streaming');
   await page.click('#settings-btn');
   await page.locator('[data-setting="model"]').getByRole('button', { name: 'Haiku' }).click();
