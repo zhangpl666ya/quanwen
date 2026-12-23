@@ -18,8 +18,10 @@ export function home(t, { pages = 5, seed = '' } = {}) {
   const pdf = join(dir, '测试书.pdf');
   fs.mkdirSync(data);
   fs.writeFileSync(pdf, makePdf(pages, { seed }));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
-  return { dir, data, pdf, bookDir: () => join(data, fs.readdirSync(data).find(n => /-[0-9a-f]{10}$/.test(n))) };
+  const stops = [];
+  // 收尾按登记的先后来，这条最早：先等服务都关了再删，不然它还在写，目录删不掉，后面的收尾也跟着不做
+  t.after(async () => { await Promise.all(stops.map(f => f())); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); });
+  return { stops, dir, data, pdf, bookDir: () => join(data, fs.readdirSync(data).find(n => /-[0-9a-f]{10}$/.test(n))) };
 }
 
 export const envFor = (data, env = {}) => ({
@@ -37,6 +39,7 @@ export async function start(t, h, { pdf = h.pdf, env = {} } = {}) {
   const u = new URL(url), key = u.searchParams.get('k');
   const stop = async () => { if (p.exitCode === null && p.signalCode === null) { const gone = new Promise(r => p.once('exit', r)); p.kill(); await gone; } };
   t.after(stop);
+  h.stops?.push(stop);
   const call = (path, init = {}) => fetch(u.origin + path, { ...init, headers: { 'x-key': key, ...init.headers } });
   const post = (path, body) => call(path, { method: 'POST', body: JSON.stringify(body) });
   const state = async () => (await call('/state')).json();
