@@ -157,7 +157,7 @@ test('窗口开着：AI 写入一秒内就地出现，不动滚动、不清正�
   assert.equal(await page.evaluate(() => window.__same), true);
   await page.locator('.toast').getByRole('button', { name: '撤销' }).click();
   await until(() => readLog(h).length === 6);
-  assert.equal(await card.count(), 0);
+  await until(async () => await card.count() === 0, 1000, '撤销后卡片还在');
 
   const m = await qw(h, ['mark', '--page', '1', '--quote', lineOf(1, 3).slice(0, 30), '--note', '这句是关键', '--json']);
   assert.equal(m.json.found, true, m.out);
@@ -166,7 +166,7 @@ test('窗口开着：AI 写入一秒内就地出现，不动滚动、不清正�
   assert.equal(await page.locator('#ai-note-text').innerText(), '这句是关键');
   await page.click('#ai-note-undo');
   await until(() => readMarks(h).length === 0);
-  assert.equal(await tag.count(), 0);
+  await until(async () => await tag.count() === 0, 1000, '撤掉后标签还在');
   const miss = await qw(h, ['mark', '--page', '2', '--quote', lineOf(1, 3), '--json']);
   assert.equal(miss.code, 1); assert.match(miss.json.error, /没有这句原文/);
   assert.equal(readMarks(h).length, 0);

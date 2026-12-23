@@ -283,10 +283,14 @@ body.is-resizing { cursor: col-resize; user-select: none; }
   display: flex;
   justify-content: center;
   pointer-events: none;
+  container: pdf-bar / inline-size;
 }
 .pdf-group {
   pointer-events: auto;
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  max-width: 100%;
   align-items: center;
   gap: 4px;
   padding: 4px 6px;
@@ -334,6 +338,16 @@ body.is-resizing { cursor: col-resize; user-select: none; }
 .seg-btn.is-on, .seg-btn.is-on svg { background: var(--ink-1); color: var(--panel); }
 .seg-btn[data-mode="ask"].is-on, .seg-btn[data-mode="ask"].is-on svg { background: var(--mark-owner); color: #fff; }
 .seg-btn[data-mode="mine"].is-on, .seg-btn[data-mode="mine"].is-on svg { background: var(--mark-self); color: #fff; }
+
+/* 书页栏窄了：先只留图标（悬停有名字），还放不下就折成两行，哪个按钮都不截掉 */
+@container pdf-bar (max-width: 660px) {
+  .pdf-group { gap: 2px; padding: 4px; }
+  .seg-btn { padding: 0 7px; }
+  .seg-btn span { display: none; }
+}
+@container pdf-bar (max-width: 480px) {
+  .bar-sep { display: none; }
+}
 
 .pdf-hist { display: flex; align-items: center; gap: 1px; }
 

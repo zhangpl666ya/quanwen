@@ -801,12 +801,14 @@ export function activate(host: Host) {
     if (g !== gen) return;
     io = new IntersectionObserver(es => {
       for (const e of es) {
-        const s = slots.find(x => x.el === e.target);
-        if (!s) continue;
+        const s = slots[Number((e.target as HTMLElement).dataset.page) - 1];
+        if (s?.el !== e.target) continue;
         if (e.isIntersecting) { near.add(s); void draw(s); } else { near.delete(s); drop(s); }
       }
       pageNo();
     }, { rootMargin: '150% 0px' });
+    // 先在外面摆好再一次放上去：边放边量栏宽，每放一页都要把前面的全部重排，500 页要卡 80 多毫秒
+    const all = document.createDocumentFragment();
     for (let n = 1; n <= d.numPages; n++) {
       const el2 = document.createElement('div');
       el2.className = 'pdf-page';
@@ -823,9 +825,10 @@ export function activate(host: Host) {
       const s: Slot = { n, w: first.width, h: first.height, el: el2, text, svg, tags, canvas: null, drawn: 0, task: null, layer: null };
       size(s);
       slots.push(s);
-      pagesEl!.append(el2);
-      io.observe(el2);
+      all.append(el2);
     }
+    pagesEl!.append(all);
+    for (const s of slots) io.observe(s.el);
     say(v?.peek ? t('pdf.peek', { label: v.peek.label }) : '');
     goPlace();
     pageNo();

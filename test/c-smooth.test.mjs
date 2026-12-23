@@ -288,6 +288,37 @@ test('C8 换书：马上显示正在打开；失败说明原因、能重试、�
   assert.deepEqual(page.errors, []);
 });
 
+test('侧栏开着、窗口变窄：工具条上每个按钮都看得见、点得到', async t => {
+  const h = home(t), s = await start(t, h), page = await openPage(t, s.url);
+  await page.locator('.pdf-bar .bar-icon').first().click();
+  for (const width of [1600, 1280, 1100, 1024, 900]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.waitForTimeout(200);
+    const hidden = await page.evaluate(() => [...document.querySelectorAll('.pdf-bar button, .pdf-bar input')].filter(x => !x.disabled).filter(x => {
+      const r = x.getBoundingClientRect(), hit = dx => x.contains(document.elementFromPoint(dx, r.top + r.height / 2));
+      return !r.width || !hit(r.left + 3) || !hit(r.right - 3);
+    }).map(x => x.title));
+    assert.deepEqual(hidden, [], `窗口宽 ${width}`);
+    if (width === 1280) assert.ok(await page.locator('.pdf-group').evaluate(e => e.offsetHeight) < 50, '常见宽度下还是一行');
+  }
+  const zoom = page.locator('.pdf-zoom-n'), was = await zoom.innerText();
+  await page.getByRole('button', { name: '放大' }).click();
+  assert.notEqual(await zoom.innerText(), was);
+});
+
+test('打开几百页的书：不会每摆一页就把前面的全部重排', async t => {
+  const h = home(t, { pages: 300 }), s = await start(t, h), page = await openPage(t, s.url);
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Performance.enable');
+  const count = async () => (await cdp.send('Performance.getMetrics')).metrics.find(m => m.name === 'LayoutCount').value;
+  const before = await count();
+  await page.reload();
+  await page.waitForSelector('.pdf-page canvas');
+  assert.equal(await page.locator('.pdf-page').count(), 300);
+  const n = await count() - before;
+  assert.ok(n < 150, `排版了 ${n} 次`);
+});
+
 test('C8 坏的 PDF：说明原因，能打开别的', async t => {
   const h = home(t), s = await start(t, h), page = await openPage(t, s.url);
   await page.setInputFiles('#file-input', { name: '坏的.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4 坏了') });
