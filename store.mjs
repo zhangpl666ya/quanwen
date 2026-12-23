@@ -1,5 +1,5 @@
 // “数据”目录的读和写都在这里。规矩：读不懂的先备份再说，写之前先看磁盘上有没有别人加的。
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import { basename, extname, join } from 'node:path';
 
@@ -34,11 +34,31 @@ const decode = buf => {
   catch { return { text: new TextDecoder('utf-8').decode(buf), clean: false }; }
 };
 
+const held = new Set();
+/** “看磁盘—改—写回”这一小段一次只许一个人做。拿着锁的死了，锁就作废 */
+function withLock(dir, f) {
+  if (held.has(dir)) return f();
+  const lock = join(dir, '写入.锁');
+  for (const end = Date.now() + 4000; ;) {
+    try { fs.writeFileSync(lock, String(process.pid), { flag: 'wx' }); break; }
+    catch (e) {
+      if (!['EEXIST', 'EPERM', 'EACCES', 'EBUSY'].includes(e.code)) throw e;
+      try { if (Date.now() - fs.statSync(lock).mtimeMs > 10000) { fs.rmSync(lock, { force: true }); continue; } } catch { /* 刚好放开了 */ }
+      if (Date.now() > end) throw new Error(`笔记目录写不进去（${e.code === 'EEXIST' ? '别的程序正在写' : e.code}），过几秒再试`);
+      pause(15);
+    }
+  }
+  held.add(dir);
+  try { return f(); }
+  finally { held.delete(dir); try { fs.rmSync(lock, { force: true }); } catch { /* 十秒后自己作废 */ } }
+}
+
 /** 原样留一份。同样内容只留一份；备份不成就抛错，后面的覆盖也就不会发生 */
-function backup(p, buf) {
+function backup(p, buf, look) {
   const hash = createHash('sha256').update(buf).digest('hex').slice(0, 8);
   const ext = extname(p);
   const name = `${basename(p, ext)}-损坏备份-${hash}${ext}`;
+  if (look) return name;
   const to = join(p, '..', name);
   if (!fs.existsSync(to) || !fs.readFileSync(to).equals(buf)) fs.writeFileSync(to, buf);
   return name;
@@ -52,7 +72,7 @@ export const hasCrop = (dir, id) => { const p = cropPath(dir, id); return Boolea
 const isItem = i => isObj(i) && isId(i.id) && Number.isFinite(i.page) && typeof i.q === 'string' && typeof i.a === 'string';
 const isMark = m => isObj(m) && isId(m.id) && Number.isFinite(m.page);
 
-export function loadItems(log) {
+export function loadItems(log, look = false) {
   const buf = readBytes(log);
   if (!buf) return { items: [], raw: null, notice: null };
   const { text, clean } = decode(buf);
@@ -72,13 +92,13 @@ export function loadItems(log) {
   }
   let notice = null;
   if (bad || !clean) {
-    const name = backup(log, buf);
-    notice = `记录.jsonl 里${bad ? `有 ${bad} 行` : '有些字'}读不出来，其余 ${items.length} 条问答都在。原文件已备份为「${name}」，在笔记目录里。`;
+    const name = backup(log, buf, look);
+    notice = `记录.jsonl 里${bad ? `有 ${bad} 行` : '有些字'}读不出来，其余 ${items.length} 条问答都在。原文件${look ? '下次在圈问里打开时会备份' : '已备份'}为「${name}」，在笔记目录里。`;
   }
   return { items, raw: text, notice };
 }
 
-export function loadMarks(file) {
+export function loadMarks(file, look = false) {
   const buf = readBytes(file);
   if (!buf) return { drawn: { marks: [], off: [] }, raw: null, notice: null };
   const { text, clean } = decode(buf);
@@ -91,8 +111,8 @@ export function loadMarks(file) {
     && drawn.marks.length === list.length;
   let notice = null;
   if (!whole) {
-    const name = backup(file, buf);
-    notice = `标注.json 坏了，读出来 ${drawn.marks.length} 处标注。原文件已备份为「${name}」，在笔记目录里，问答不受影响。`;
+    const name = backup(file, buf, look);
+    notice = `标注.json 坏了，读出来 ${drawn.marks.length} 处标注。原文件${look ? '下次在圈问里打开时会备份' : '已备份'}为「${name}」，在笔记目录里，问答不受影响。`;
   }
   return { drawn, raw: text, notice };
 }
@@ -100,10 +120,10 @@ export function loadMarks(file) {
 const tell = (b, text) => { if (text && !b.notices.includes(text)) b.notices.push(text); };
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
-/** 一本书在磁盘上的位置和现在的内容 */
-export function openStore(dir, title) {
+/** 一本书在磁盘上的位置和现在的内容。look：只看，不往目录里放任何东西 */
+export function openStore(dir, title, look = false) {
   const log = join(dir, '记录.jsonl'), marksFile = join(dir, '标注.json');
-  const got = loadItems(log), drew = loadMarks(marksFile);
+  const got = loadItems(log, look), drew = loadMarks(marksFile, look);
   const b = {
     dir, title, log, marksFile, placeFile: join(dir, '看到哪.json'),
     items: got.items, drawn: drew.drawn, notices: [], rawLog: got.raw, rawMarks: drew.raw,
@@ -159,14 +179,14 @@ function saveMarks(b) {
 }
 
 /** 加一条或换掉同编号的那条 */
-export function putItem(b, item) {
+export const putItem = (b, item) => withLock(b.dir, () => {
   syncItems(b);
   const at = b.items.findIndex(i => i.id === item.id);
   if (at >= 0) b.items[at] = item; else b.items.push(item);
   saveItems(b);
-}
+});
 
-export function removeItem(b, id) {
+export const removeItem = (b, id) => withLock(b.dir, () => {
   syncItems(b);
   const at = b.items.findIndex(i => i.id === id);
   if (at < 0) return false;
@@ -175,10 +195,10 @@ export function removeItem(b, id) {
   if (b.drawn.off.includes(id)) changeMarks(b, { show: [id] });
   try { const crop = cropPath(b.dir, id); if (crop) fs.rmSync(crop, { force: true }); } catch { /* 图留着不碍事 */ }
   return true;
-}
+});
 
 /** 同一个改动送两次结果一样：没收到回信可以放心再送 */
-export function changeMarks(b, { add = [], remove = [], hide = [], show = [] }) {
+export const changeMarks = (b, { add = [], remove = [], hide = [], show = [] }) => withLock(b.dir, () => {
   if (!add.every(isMark)) throw Object.assign(new Error('标注缺编号或页码'), { status: 400 });
   syncMarks(b);
   const old = b.drawn, drop = new Set([...remove, ...add.map(m => m.id)]);
@@ -188,7 +208,7 @@ export function changeMarks(b, { add = [], remove = [], hide = [], show = [] }) 
     off: [...new Set([...old.off, ...hide])].filter(id => !show.includes(id)),
   };
   try { saveMarks(b); } catch (e) { b.drawn = old; throw e; }
-}
+});
 
 export function rebuildMarkdown(b) {
   const parts = [`# ${b.title}\n`];
@@ -199,4 +219,44 @@ export function rebuildMarkdown(b) {
     parts.push(`${item.a}\n`);
   }
   writeTextAtomic(join(b.dir, '问答.md'), parts.join('\n'));
+}
+
+// ── AI 加的内容：by 是 'ai'，页面上认得出来，也只有这些能由命令行撤掉 ──
+const bad = message => Object.assign(new Error(message), { status: 400 });
+const in01 = n => Number.isFinite(n) && n >= 0 && n <= 1;
+
+/** 一处标注：指一句原文（quote）、一个框（box: [x, y, 宽, 高]）或一个点（point: [x, y]），坐标都是页面的 0–1 */
+export function aiMark({ page, quote, box, point, note }) {
+  const m = { id: randomUUID(), page, by: 'ai', at: new Date().toISOString() };
+  if (quote) m.quote = quote;
+  else if (box) {
+    const [x, y, w, h] = box;
+    if (box.length !== 4 || ![x, y, w, h, x + w, y + h].every(n => in01(Math.round(n * 1e6) / 1e6)) || !w || !h) throw bad('框要写成 x,y,宽,高，都是 0 到 1 之间的小数，而且不能超出页面');
+    m.inner = { kind: 'region', x, y, w, h };
+  } else if (point) {
+    if (point.length !== 2 || !point.every(in01)) throw bad('点要写成 x,y，都是 0 到 1 之间的小数');
+    m.inner = { kind: 'point', x: point[0], y: point[1] };
+  } else throw bad('没说标在哪');
+  if (note) m.note = note;
+  return m;
+}
+/** 一条问答；replyTo 是接着哪一条说的 */
+export const aiItem = ({ page, q, a, quote, replyTo }) => ({
+  id: randomUUID(), page, anchor: quote ? { kind: 'text', quote } : null, q, a, at: new Date().toISOString(), by: 'ai', ...(replyTo ? { replyTo } : {}),
+});
+
+/** 加几条、撤几条；读者自己的内容不许从这里撤 */
+export function applyAi(b, { items = [], marks = [], remove = [] }) {
+  if (!items.every(i => isItem(i) && i.by === 'ai' && i.a.trim()) || !marks.every(m => isMark(m) && m.by === 'ai')) throw bad('内容不完整');
+  syncItems(b); syncMarks(b);
+  const goneItems = [], goneMarks = [];
+  for (const id of remove) {
+    const it = b.items.find(i => i.id === id), m = b.drawn.marks.find(x => x.id === id);
+    if (!it && !m) throw Object.assign(new Error(`没有编号是 ${id} 的内容`), { status: 404 });
+    if ((it ?? m).by !== 'ai') throw Object.assign(new Error(`${id} 是读者自己的，命令行不删读者的内容`), { status: 403 });
+    (it ? goneItems : goneMarks).push(id);
+  }
+  for (const i of items) putItem(b, i);
+  if (marks.length || goneMarks.length) changeMarks(b, { add: marks, remove: goneMarks });
+  for (const id of goneItems) removeItem(b, id);
 }
