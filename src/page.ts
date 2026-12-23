@@ -24,7 +24,8 @@ interface Item {
   at?: string;
   hasCrop?: boolean;
   cropUrl?: string;
-  failed?: boolean;
+  /** 没答完（停下了、出错了）；磁盘上也这么记 */
+  partial?: boolean;
 }
 interface Mark { id: string; page: number; inner: any }
 interface RecentBook { id: string; title: string; pdf: string; exists: boolean; page: number; count: number; openedAt: string }
@@ -37,6 +38,7 @@ interface AppState {
   items: Item[];
   marks: Mark[];
   off: string[];
+  notices: string[];
   recent: RecentBook[];
   settings: Settings;
   claudeAvailable: boolean;
@@ -58,6 +60,8 @@ let totalPages = 0;
 let filterMode: 'all' | 'page' = 'all';
 let searchQuery = '';
 let busy = false;
+/** 正在答的那一条；stopped：按了停止、删了它 */
+let answering: { id: string; stopped: boolean } | null = null;
 
 // ── DOM 引用 ──
 const appShell = $<HTMLDivElement>('.app-shell');
@@ -142,22 +146,31 @@ function formatTime(iso?: string): string {
   return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
 }
 
-function showWarn(text: string, actionLabel?: string, onAction?: () => void) {
-  warnBar.replaceChildren();
+/** 顶上的提醒：一件事一行（key 相同就换掉），互不顶掉 */
+function showWarn(key: string, text: string, ...actions: [label: string, run: () => void][]) {
+  const row = document.createElement('div');
+  row.className = 'warn-row';
+  row.dataset.key = key;
   const span = document.createElement('span');
   span.textContent = text;
-  warnBar.append(span);
-  if (actionLabel && onAction) {
+  row.append(span);
+  for (const [label, run] of actions) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'op-btn';
-    btn.textContent = actionLabel;
-    btn.onclick = onAction;
-    warnBar.append(btn);
+    btn.textContent = label;
+    btn.onclick = run;
+    row.append(btn);
   }
+  const old = warnRow(key);
+  if (old) old.replaceWith(row); else warnBar.append(row);
   warnBar.hidden = false;
 }
-const clearWarn = () => { warnBar.hidden = true; warnBar.replaceChildren(); };
+const warnRow = (key: string) => warnBar.querySelector<HTMLElement>(`[data-key="${CSS.escape(key)}"]`);
+function clearWarn(key?: string) {
+  if (key) warnRow(key)?.remove(); else warnBar.replaceChildren();
+  warnBar.hidden = !warnBar.childElementCount;
+}
 
 function applyTheme(s: Settings) {
   document.documentElement.dataset.theme = s.theme || 'light';
@@ -253,11 +266,35 @@ function change(c: Change, mode: 'new' | 'undo' | 'redo' = 'new') {
   tool.setUndoState(undos.length > 0, redos.length > 0);
   renderMarksTab();
 
-  void call('/marks', { method: 'POST', body: JSON.stringify(c), keepalive: true })
-    .then(r => { if (!r.ok) throw new Error(String(r.status)); })
-    .catch(() => showWarn('刚才的标注没存上，请检查服务状态后重试。', '关闭', clearWarn));
+  unsaved.push(c);
+  void saveMarks();
   return anchors();
 }
+
+// 标注一笔一笔按顺序送；没送成的留在队里，点“重试”或下次再画时一起补上
+const unsaved: Change[] = [];
+let savingMarks: Promise<boolean> | null = null;
+function saveMarks(): Promise<boolean> {
+  return savingMarks ??= (async () => {
+    try {
+      while (unsaved.length) {
+        const body = JSON.stringify({ ...unsaved[0], bookId: app.bookId });
+        // keepalive 的请求体不能超过 64 KB，长笔迹会直接被浏览器拒掉
+        const r = await call('/marks', { method: 'POST', body, keepalive: body.length < 20000 });
+        if (!r.ok) throw Object.assign(new Error((await r.text()) || String(r.status)), { refused: r.status < 500 });
+        unsaved.shift();
+      }
+      clearWarn('marks');
+      return true;
+    } catch (e) {
+      const why = e instanceof TypeError ? '连不上圈问的服务' : (e as Error).message;
+      showWarn('marks', `有 ${unsaved.length} 处标注改动还没存上（${why}）。先别关窗口。`, ['重试', () => void saveMarks()],
+        ...((e as { refused?: boolean }).refused ? [['放弃', () => { unsaved.length = 0; clearWarn('marks'); }] as [string, () => void]] : []));
+      return false;
+    } finally { savingMarks = null; }
+  })();
+}
+addEventListener('beforeunload', e => { if (unsaved.length) e.preventDefault(); });
 
 function doUndo() {
   const c = undos.pop();
@@ -389,7 +426,7 @@ const tool = activate({
   }, 'new'),
   store: {
     get: async () => app.place,
-    put: (_k, place) => call('/place', { method: 'POST', body: JSON.stringify(place), keepalive: true }),
+    put: (_k, place) => call('/place', { method: 'POST', body: JSON.stringify({ ...(place as object), bookId: app.bookId }), keepalive: true }),
   },
   onPageChange(page, total) {
     currentPage = page;
@@ -622,6 +659,12 @@ function buildCard(i: Item): { el: HTMLElement; body: HTMLDivElement; cropHost: 
   tag.textContent = tagOf(i);
   jumpBtn.append(tag, `第 ${i.page} 页`);
   meta.append(jumpBtn);
+  const partialEl = document.createElement('span');
+  partialEl.className = 'meta-partial';
+  partialEl.textContent = '没答完';
+  partialEl.title = '停下了或出错了，点“重答”可以重新问';
+  partialEl.hidden = !i.partial;
+  meta.append(partialEl);
 
   const timeStr = formatTime(i.at);
   if (timeStr) {
@@ -728,9 +771,19 @@ function showItem(i: Item) {
 }
 
 async function removeItem(item: Item, cardEl: HTMLElement) {
-  if (busy && items[items.length - 1]?.id === item.id) {
-    await call('/stop', { method: 'POST' });
+  const key = `del-${item.id}`;
+  cardEl.classList.add('is-removing');
+  try {
+    if (answering?.id === item.id) await stopAnswer();
+    const r = await call(`/items/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+    if (!r.ok && r.status !== 404) throw new Error((await r.text()) || String(r.status)); // 404：磁盘上本来就没有
+  } catch (e) {
+    cardEl.classList.remove('is-removing');
+    const why = e instanceof TypeError ? '连不上圈问的服务' : (e as Error).message;
+    showWarn(key, `「${item.q.slice(0, 20)}」没删掉（${why}），它还在。`, ['重试', () => void removeItem(item, cardEl)], ['算了', () => clearWarn(key)]);
+    return;
   }
+  clearWarn(key);
   const idx = items.indexOf(item);
   if (idx >= 0) items.splice(idx, 1);
   off.delete(item.id);
@@ -740,9 +793,6 @@ async function removeItem(item: Item, cardEl: HTMLElement) {
   applyFilters();
   renderMarksTab();
   void tool.update({ anchors: anchors() });
-  if (!item.failed) {
-    void call(`/items/${encodeURIComponent(item.id)}`, { method: 'DELETE' }).catch(() => {});
-  }
   toast('已删除这条问答');
 }
 
@@ -844,19 +894,41 @@ function setBusy(on: boolean) {
   sendBtn.hidden = on;
 }
 
+function errBox(text: string, item: Item, cardEl: HTMLElement) {
+  const box = document.createElement('div');
+  box.className = 'err-box';
+  const span = document.createElement('span');
+  span.textContent = text;
+  const retry = document.createElement('button');
+  retry.type = 'button';
+  retry.textContent = '重试';
+  retry.onclick = () => void retryItem(item, cardEl);
+  box.append(span, retry);
+  return box;
+}
+
+async function stopAnswer() {
+  if (answering) answering.stopped = true;
+  const r = await call('/stop', { method: 'POST' });
+  if (!r.ok) throw new Error(String(r.status));
+}
+
 async function streamAnswer(item: Item, cardEl: HTMLElement, body: HTMLDivElement, cropHost: HTMLDivElement, lookId?: string) {
   if (busy) {
-    await call('/stop', { method: 'POST' });
+    await stopAnswer();
     while (busy) await new Promise(r => setTimeout(r, 30));
   }
   setBusy(true);
-  item.failed = false;
+  const me = answering = { id: item.id, stopped: false };
+  // 重答：新的答完整了才换掉旧的，中途停下、出错都退回旧的
+  const old = { a: item.a, at: item.at, partial: item.partial };
+  item.a = '';
+  let error = '', kept = false, saved = false, raf = 0;
   cardEl.classList.remove('is-error');
   body.classList.remove('is-streaming');
   body.innerHTML = `<div class="thinking"><span class="thinking-dots"><i></i><i></i><i></i></span><span>正在看第 ${item.page} 页…</span></div>`;
   cardEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
 
-  let raf = 0;
   try {
     let sentCrop: string | null = null;
     if (item.anchor && lookId && early?.id === lookId) sentCrop = await early.crop;
@@ -876,9 +948,10 @@ async function streamAnswer(item: Item, cardEl: HTMLElement, body: HTMLDivElemen
     }
 
     const where = item.anchor ? await tool.anchors.describe(item.anchor) : `正在看第 ${item.page} 页`;
+    if (me.stopped) { seen.clear(); throw new Error('已停止生成'); }
     const res = await call('/ask', {
       method: 'POST',
-      body: JSON.stringify({ item: { id: item.id, page: item.page, anchor: item.anchor, q: item.q }, where, images, crop, lookId }),
+      body: JSON.stringify({ item: { id: item.id, page: item.page, anchor: item.anchor, q: item.q }, where, images, crop, lookId, bookId: app.bookId }),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
@@ -904,61 +977,49 @@ async function streamAnswer(item: Item, cardEl: HTMLElement, body: HTMLDivElemen
         }
         if (m.fresh) seen.clear();
         if (m.saved) {
+          saved = true;
           item.at = m.saved.at;
+          item.partial = Boolean(m.saved.partial);
           item.hasCrop = Boolean(m.saved.hasCrop);
-          const timeEl = cardEl.querySelector('.meta-time');
-          if (!timeEl && item.at) {
-            const tSpan = document.createElement('span');
-            tSpan.className = 'meta-time';
-            tSpan.textContent = formatTime(item.at);
-            cardEl.querySelector('.meta-jump')?.after(tSpan);
-          }
         }
-        if (m.error) {
-          cancelAnimationFrame(raf);
-          raf = 0;
-          body.classList.remove('is-streaming');
-          if (item.a) { body.innerHTML = marked.parse(item.a) as string; enhanceCodeBlocks(body); }
-          else { body.replaceChildren(); item.failed = true; }
-          cardEl.classList.add('is-error');
-          const box = document.createElement('div');
-          box.className = 'err-box';
-          const span = document.createElement('span');
-          span.textContent = m.error;
-          const retry = document.createElement('button');
-          retry.type = 'button';
-          retry.textContent = '重试';
-          retry.onclick = () => void retryItem(item, cardEl);
-          box.append(span, retry);
-          body.append(box);
-        }
+        if (m.kept) kept = true;
+        if (m.error) error = m.error;
+        if (m.unsaved) saved = true;
+        if (m.unsaved) showWarn('save', `${m.unsaved}。先别关窗口，处理好后再问一句或重答就会一起存上。`, ['知道了', () => clearWarn('save')]);
       }
     }
-    if (raf) { cancelAnimationFrame(raf); raf = 0; }
-    body.classList.remove('is-streaming');
-    if (item.a && !cardEl.classList.contains('is-error')) {
-      body.innerHTML = marked.parse(item.a) as string;
-      enhanceCodeBlocks(body);
-    }
+    if (!saved && !kept && !error) error = '回答断在半路，圈问的服务可能退出了';
   } catch (e) {
     seen.clear();
-    body.classList.remove('is-streaming');
-    if (!item.a) { body.replaceChildren(); item.failed = true; }
-    cardEl.classList.add('is-error');
-    const box = document.createElement('div');
-    box.className = 'err-box';
-    const span = document.createElement('span');
-    span.textContent = `没问成：${(e as Error).message}`;
-    const retry = document.createElement('button');
-    retry.type = 'button';
-    retry.textContent = '重试';
-    retry.onclick = () => void retryItem(item, cardEl);
-    box.append(span, retry);
-    body.append(box);
+    error = me.stopped ? '已停止生成' : `没问成：${e instanceof TypeError ? '连不上圈问的服务' : (e as Error).message}`;
   } finally {
+    if (raf) cancelAnimationFrame(raf);
+    body.classList.remove('is-streaming');
+    if (error && old.a) {
+      Object.assign(item, old);
+      error += '。原来的回答还在，没有动';
+    } else if (error && !saved) item.partial = true;
+    body.innerHTML = item.a ? marked.parse(item.a) as string : '';
+    enhanceCodeBlocks(body);
+    if (error) body.append(errBox(error, item, cardEl));
+    cardEl.classList.toggle('is-error', Boolean(error));
+    syncMeta(item, cardEl);
+    answering = null;
     setBusy(false);
     applyFilters();
   }
+}
+
+/** 时间、“没答完”跟着这条问答走 */
+function syncMeta(item: Item, cardEl: HTMLElement) {
+  cardEl.querySelector<HTMLElement>('.meta-partial')!.hidden = !item.partial;
+  let timeEl = cardEl.querySelector('.meta-time');
+  if (!timeEl && item.at) {
+    timeEl = document.createElement('span');
+    timeEl.className = 'meta-time';
+    cardEl.querySelector('.meta-ops')!.before(timeEl);
+  }
+  if (timeEl) timeEl.textContent = formatTime(item.at);
 }
 
 async function send(q: string, page: number, anchor: any, lookId?: string) {
@@ -975,14 +1036,13 @@ async function send(q: string, page: number, anchor: any, lookId?: string) {
 }
 
 async function retryItem(item: Item, cardEl: HTMLElement) {
-  item.a = '';
   seen.clear();
   const body = cardEl.querySelector<HTMLDivElement>('.answer')!;
   const cropHost = cardEl.querySelector<HTMLDivElement>('.qa-crop-wrap')!;
   await streamAnswer(item, cardEl, body, cropHost);
 }
 
-stopBtn.onclick = () => void call('/stop', { method: 'POST' });
+stopBtn.onclick = () => void stopAnswer().catch(() => toast('没停下来：连不上圈问的服务'));
 
 moreForm.onsubmit = e => {
   e.preventDefault();
@@ -1036,7 +1096,7 @@ function renderRecent(container: HTMLElement) {
     }
     btn.onclick = async () => {
       bookPop.hidden = true;
-      if (b.id === app.bookId) return;
+      if (b.id === app.bookId || !(await readyToSwitch())) return;
       const r = await call('/switch-book', { method: 'POST', body: JSON.stringify({ id: b.id }) });
       const data = await r.json();
       if (r.ok && data.state) {
@@ -1111,8 +1171,16 @@ $('#act-open-folder').onclick = async () => {
   await call('/open-folder', { method: 'POST' });
 };
 
+/** 换书以前先把没存上的标注送完，不然就对不上书了 */
+async function readyToSwitch() {
+  if (!unsaved.length || await saveMarks()) return true;
+  toast('还有标注没存上，存好了再换书');
+  return false;
+}
+
 async function openBookFlow() {
   bookPop.hidden = true;
+  if (!(await readyToSwitch())) return;
   if (app.canPickFile) {
     const r = await call('/open-book', { method: 'POST' });
     const data = await r.json();
@@ -1134,6 +1202,7 @@ async function uploadPdfFile(file: File) {
     toast('请选择 PDF 文件');
     return;
   }
+  if (!(await readyToSwitch())) return;
   toast(`正在打开《${file.name.replace(/\.pdf$/i, '')}》…`);
   try {
     const r = await call('/upload-book', {
@@ -1207,10 +1276,10 @@ async function applyBookState(st: AppState) {
   renderOutlineTab();
   renderMarksTab();
 
+  clearWarn();
+  st.notices.forEach((text, n) => showWarn(`notice-${n}`, text, ['知道了', () => clearWarn(`notice-${n}`)]));
   if (!st.claudeAvailable) {
-    showWarn('未检测到本机 Claude Code（claude 命令），PDF 阅读与标注仍可正常使用；问答需先安装并登录 Claude Code。', '知道了', clearWarn);
-  } else {
-    clearWarn();
+    showWarn('claude', '未检测到本机 Claude Code（claude 命令），PDF 阅读与标注仍可正常使用；问答需先安装并登录 Claude Code。', ['知道了', () => clearWarn('claude')]);
   }
 
   if (!st.bookId) {

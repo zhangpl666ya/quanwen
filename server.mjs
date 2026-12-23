@@ -6,6 +6,7 @@ import { createInterface } from 'node:readline';
 import * as fs from 'node:fs';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readJson, writeJsonAtomic, openStore, syncItems, syncMarks, putItem, removeItem, changeMarks, rebuildMarkdown, cropPath, hasCrop } from './store.mjs';
 
 const DEFAULT_MODEL = process.env.QW_MODEL ?? 'opus';
 const DEFAULT_EFFORT = process.env.QW_EFFORT ?? 'low';
@@ -21,20 +22,6 @@ const dist = join(here, 'dist');
 const data = process.env.QW_DATA ?? join(here, '数据');
 fs.mkdirSync(data, { recursive: true });
 
-const readJson = (p, or) => {
-  try { return JSON.parse(fs.readFileSync(p, 'utf8')); }
-  catch (e) { if (e.code === 'ENOENT') return or; return or; }
-};
-const writeJsonAtomic = (p, obj) => {
-  const tmp = `${p}.新`;
-  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2));
-  fs.renameSync(tmp, p);
-};
-const writeTextAtomic = (p, text) => {
-  const tmp = `${p}.新`;
-  fs.writeFileSync(tmp, text);
-  fs.renameSync(tmp, p);
-};
 const safeName = name => name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 40).trim() || '未命名';
 
 /** 后台没有窗口：要选文件、要说出了什么事，在 Windows 上借系统自己的框（字走环境变量，不拼进命令） */
@@ -99,33 +86,9 @@ function saveSettings(patch) {
 const lastFile = join(data, '上次.json');
 let book = null;
 let cc = null, turn = null, look = null, stops = 0;
-
-function readItems(logPath) {
-  if (!fs.existsSync(logPath)) return [];
-  const out = [];
-  for (const line of fs.readFileSync(logPath, 'utf8').split('\n')) {
-    if (!line.trim()) continue;
-    try { out.push(JSON.parse(line)); } catch { /* skip corrupted line */ }
-  }
-  return out;
-}
-
-function writeItems(b) {
-  const content = b.items.map(i => JSON.stringify(i)).join('\n') + (b.items.length ? '\n' : '');
-  writeTextAtomic(b.log, content);
-}
-
-function rebuildMarkdown(b) {
-  const parts = [`# ${b.title}\n`];
-  for (const item of b.items) {
-    const hasCrop = fs.existsSync(join(b.dir, `${item.id}.webp`));
-    parts.push(`## 第 ${item.page} 页：${item.q}\n`);
-    if (hasCrop) parts.push(`![圈的地方](${item.id}.webp)\n`);
-    else if (item.anchor?.kind === 'text' && item.anchor.quote) parts.push(`> ${String(item.anchor.quote).replace(/\n/g, '\n> ')}\n`);
-    parts.push(`${item.a}\n`);
-  }
-  writeTextAtomic(join(b.dir, '问答.md'), parts.join('\n'));
-}
+/** 删掉的编号：还在路上的回答回来了也不再存 */
+const gone = new Set();
+let startNotice = '';
 
 function listRecent() {
   const entries = [];
@@ -172,49 +135,32 @@ function loadBook(pdfPath, customTitle) {
   const metaFile = join(dir, '书.json');
   const prevMeta = readJson(metaFile, {});
   const resolvedTitle = customTitle || (basename(abs) === '原书.pdf' && prevMeta.title ? prevMeta.title : title);
-  writeJsonAtomic(metaFile, { title: resolvedTitle, pdf: abs, openedAt: new Date().toISOString() });
 
-  const lastData = readJson(lastFile, {});
-  const prevRecent = Array.isArray(lastData.recent) ? lastData.recent.filter(p => p && p !== abs) : [];
-  writeJsonAtomic(lastFile, { pdf: abs, recent: [abs, ...prevRecent].slice(0, 12) });
-
-  const log = join(dir, '记录.jsonl');
-  const placeFile = join(dir, '看到哪.json');
-  const marksFile = join(dir, '标注.json');
-  const drawn = readJson(marksFile, { marks: [], off: [] });
-  if (!Array.isArray(drawn.marks)) drawn.marks = [];
-  if (!Array.isArray(drawn.off)) drawn.off = [];
-  const items = readItems(log);
-
-  // 切书时清理旧对话
+  // 切书时先收住旧对话：没答完的那半截要在读新书的记录之前存好（可能就是同一本）
   stops++;
   look = null;
   drop('切书了');
 
-  book = { id, pdf: abs, title: resolvedTitle, dir, log, placeFile, marksFile, drawn, items };
+  book = Object.assign(openStore(dir, resolvedTitle), { id, pdf: abs }); // 读不出来就抛错，原来那本还开着
+  writeJsonAtomic(metaFile, { ...prevMeta, title: resolvedTitle, pdf: abs, openedAt: new Date().toISOString() });
+  const lastData = readJson(lastFile, {});
+  const prevRecent = Array.isArray(lastData.recent) ? lastData.recent.filter(p => p && p !== abs) : [];
+  writeJsonAtomic(lastFile, { pdf: abs, recent: [abs, ...prevRecent].slice(0, 12) });
   if (ready) claude();
   return book;
 }
 
-function changeMarks({ add = [], remove = [], hide = [], show = [] }) {
-  if (!book) return;
-  book.drawn.marks = [...book.drawn.marks.filter(m => !remove.includes(m.id)), ...add];
-  book.drawn.off = [...new Set([...book.drawn.off, ...hide])].filter(id => !show.includes(id));
-  writeJsonAtomic(book.marksFile, book.drawn);
-}
+/** 页面说的是哪本书就只动哪本：切书前后送到的请求不能落到另一本上 */
+const checkBook = id => {
+  if (!book) throw Object.assign(new Error('当前没有打开的 PDF'), { status: 409 });
+  if (id && id !== book.id) throw Object.assign(new Error('书已经切换了，这次改动没有写进新打开的书'), { status: 409 });
+};
 
 function deleteItem(id) {
   if (!book) return false;
-  const idx = book.items.findIndex(i => i.id === id);
-  if (idx < 0) return false;
-  book.items.splice(idx, 1);
-  book.drawn.off = book.drawn.off.filter(x => x !== id);
-  writeJsonAtomic(book.marksFile, book.drawn);
-  writeItems(book);
-  rebuildMarkdown(book);
-  const cropPath = join(book.dir, `${id}.webp`);
-  try { if (fs.existsSync(cropPath)) fs.unlinkSync(cropPath); } catch { /* ignore */ }
-  return true;
+  gone.add(id);
+  if (turn?.itemId === id) { stops++; drop('已停止生成'); }
+  return removeItem(book, id);
 }
 
 // 启动时决定初始 PDF
@@ -229,7 +175,10 @@ if (!initialPdf || !fs.existsSync(initialPdf)) {
     initialPdf = null;
   }
 }
-if (initialPdf && fs.existsSync(initialPdf)) loadBook(initialPdf);
+if (initialPdf && fs.existsSync(initialPdf)) {
+  try { loadBook(initialPdf); }
+  catch (e) { console.error(e); startNotice = `《${basename(initialPdf, extname(initialPdf))}》没打开：${e.message}`; }
+}
 
 // ── Claude Code：提前起好等着，一本书一场对话；停下就关掉，下次重起并带上最近两问 ──
 function findClaudeExe() {
@@ -300,7 +249,7 @@ const post = (me, content) => {
 function before(me) {
   const fresh = !me.used;
   me.used = true;
-  const items = book?.items ?? [];
+  const items = (book?.items ?? []).filter(i => i.a.trim());
   return fresh && items.length
     ? [{ type: 'text', text: '前面问过的（供参考）：\n' + items.slice(-2).map(i => `第 ${i.page} 页，问：${i.q}\n答：${i.a}`).join('\n\n') }]
     : [];
@@ -322,7 +271,7 @@ function lookFirst(id, images) {
       return;
     }
     const error = await new Promise(end => {
-      turn = { text() {}, end(e) { turn = null; end(e); } };
+      turn = { itemId: null, text() {}, end(e) { turn = null; end(e); } };
       post(me, [...before(me), ...pics(images), { type: 'text', text: '读者还在打字。先看图，只回一个"好"。' }]);
     });
     if (!error) mine.me = me;
@@ -345,49 +294,61 @@ async function runMockStream(item, where) {
     `可以用一小段 Python 数值验证一下（针对「${item.q}」，位置：${where}）：\n\n`,
     "```python\nimport math\nx0, dx = 1.0, 0.01\napprox = math.sin(x0) + math.cos(x0) * dx\nprint(abs(math.sin(x0 + dx) - approx))\n```\n",
   ];
-  for (const c of chunks) {
+  for (const [i, c] of chunks.entries()) {
     if (turn !== mine) return;
+    if (item.q.includes('[[答到一半出错]]') && i === 3) return mine.end('假回答：答到一半出错');
+    if (item.q.includes('[[没有回答]]')) return mine.end('假回答：没有回答');
     mine.text(c);
     await new Promise(r => setTimeout(r, 35));
   }
   if (turn === mine) mine.end(null);
 }
 
-async function answer(res, { item, where, images = [], crop, lookId }) {
+async function answer(res, { item, where, images = [], crop, lookId, bookId }) {
   const say = o => { if (!res.writableEnded) res.write(JSON.stringify(o) + '\n'); };
-  if (!book) { say({ error: '请先打开一本 PDF' }); return void res.end(); }
+  if (!book || (bookId && bookId !== book.id)) { say({ error: book ? '书已经切换了' : '请先打开一本 PDF' }); return void res.end(); }
+  if (!cropPath(book.dir, String(item?.id ?? ''))) { say({ error: '提问缺少编号' }); return void res.end(); }
+  const curBook = book;
+  let a = '';
+  const finish = error => {
+    if (!error && !a.trim()) error = 'Claude 没有给出回答';
+    if (error) say({ error });
+    if (!cc) say({ fresh: true });
+    try {
+      if (gone.has(item.id)) return;
+      if (book === curBook) syncItems(curBook);
+      // 重答没答完就留着原来那条；头一次问的，问到一半也存（问题和圈都在），标上没答完
+      const { partial, ...old } = curBook.items.find(x => x.id === item.id) ?? {};
+      if (error && old.a?.trim()) return say({ kept: true });
+      const done = { ...old, ...item, a, at: new Date().toISOString(), ...(error ? { partial: true } : {}) };
+      if (crop) fs.writeFileSync(cropPath(curBook.dir, done.id), Buffer.from(crop, 'base64'));
+      putItem(curBook, done);
+      say({ saved: { id: done.id, at: done.at, partial: Boolean(error), hasCrop: hasCrop(curBook.dir, done.id) } });
+    } catch (e) {
+      console.error(e);
+      say({ unsaved: `回答没写进磁盘：${e.message}` });
+    } finally {
+      if (!res.writableEnded) res.end();
+    }
+  };
+
   const ahead = look && (!lookId || look.id === lookId) ? look : null;
   const stop = stops;
   look = null;
   await ahead?.done;
-  if (stop !== stops) { say({ error: '已停止生成' }); say({ fresh: true }); return void res.end(); }
+  if (stop !== stops) { say({ fresh: true }); return finish('已停止生成'); } // 这次带来的图没送出去
+  if (turn) drop('已停止生成'); // 等预读的时候又来了一问：后来的算数
   const me = claude();
-  if (!me) {
-    say({ error: '没找到本机已登录的 Claude Code（claude 命令）。请先安装并登录 Claude Code，或在环境变量 QW_CLAUDE 中指定路径。' });
-    say({ fresh: true });
-    return void res.end();
-  }
+  if (!me) say({ fresh: true });
+  if (!me) return finish('没找到本机已登录的 Claude Code（claude 命令）。请先安装并登录 Claude Code，或在环境变量 QW_CLAUDE 中指定路径。');
   if (ahead && ahead.me !== me) images = [...ahead.images, ...images];
-  let a = '';
-  const curBook = book;
   const content = [...before(me), ...pics(images), { type: 'text', text: `《${curBook.title}》${where}。\n问：${item.q}` }];
   turn = {
+    itemId: item.id,
     text(t) { a += t; say({ text: t }); },
     end(error) {
       turn = null;
-      if (error) say({ error });
-      if (!cc) say({ fresh: true });
-      if (a && book === curBook) {
-        const done = { ...item, a, at: new Date().toISOString() };
-        const existingIdx = curBook.items.findIndex(x => x.id === done.id);
-        if (existingIdx >= 0) curBook.items[existingIdx] = done;
-        else curBook.items.push(done);
-        if (crop) fs.writeFileSync(join(curBook.dir, `${done.id}.webp`), Buffer.from(crop, 'base64'));
-        writeItems(curBook);
-        rebuildMarkdown(curBook);
-        say({ saved: { id: done.id, at: done.at, hasCrop: Boolean(crop) || fs.existsSync(join(curBook.dir, `${done.id}.webp`)) } });
-      }
-      if (!res.writableEnded) res.end();
+      finish(error);
       if (book === curBook) claude();
     },
   };
@@ -403,11 +364,10 @@ function getStatePayload() {
     claudeAvailable: Boolean(claudeExe || mockClaude),
     canPickFile: isWin,
   };
-  if (!book) return { ...base, bookId: null, title: '', pdfPath: '', place: null, items: [], marks: [], off: [] };
-  const enrichedItems = book.items.map(i => ({
-    ...i,
-    hasCrop: fs.existsSync(join(book.dir, `${i.id}.webp`)),
-  }));
+  if (!book) return { ...base, bookId: null, title: '', pdfPath: '', place: null, items: [], marks: [], off: [], notices: startNotice ? [startNotice] : [] };
+  syncItems(book);
+  syncMarks(book);
+  const enrichedItems = book.items.map(i => ({ ...i, hasCrop: hasCrop(book.dir, i.id) }));
   return {
     ...base,
     bookId: book.id,
@@ -417,6 +377,7 @@ function getStatePayload() {
     items: enrichedItems,
     marks: book.drawn.marks,
     off: book.drawn.off,
+    notices: book.notices,
   };
 }
 
@@ -490,19 +451,23 @@ const server = createServer(async (req, res) => {
 
     if (req.method === 'GET' && pathname.startsWith('/crop/')) {
       const id = pathname.slice('/crop/'.length);
-      if (!book || !/^[a-zA-Z0-9_-]{4,64}$/.test(id)) return void res.writeHead(404).end();
-      const file = join(book.dir, `${id}.webp`);
-      if (!fs.existsSync(file)) return void res.writeHead(404).end();
+      if (!book || !cropPath(book.dir, id)) return void res.writeHead(404).end();
+      const file = cropPath(book.dir, id);
+      if (!hasCrop(book.dir, id)) return void res.writeHead(404).end();
       res.writeHead(200, { 'content-type': 'image/webp', 'cache-control': 'private, max-age=3600' });
       return void fs.createReadStream(file).pipe(res);
     }
 
     if (at === 'POST /place') {
-      if (book) writeJsonAtomic(book.placeFile, await bodyJson(req));
+      const { bookId, ...place } = await bodyJson(req);
+      checkBook(bookId);
+      writeJsonAtomic(book.placeFile, place);
       return ok();
     }
     if (at === 'POST /marks') {
-      changeMarks(await bodyJson(req));
+      const { bookId, ...c } = await bodyJson(req);
+      checkBook(bookId);
+      changeMarks(book, c);
       return ok();
     }
     if (at === 'POST /settings') {
