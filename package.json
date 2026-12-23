@@ -6,7 +6,9 @@
   "description": "圈问：在 PDF 上圈一下，问一句。从书桌之灵第三版拆出来的。",
   "scripts": {
     "build": "node build.mjs",
-    "start": "node server.mjs"
+    "start": "node server.mjs",
+    "test": "node --test --test-concurrency=2 \"test/*.test.mjs\"",
+    "types": "tsc"
   },
   "dependencies": {
     "katex": "^0.18.10",
@@ -15,6 +17,8 @@
     "pdfjs-dist": "^6.5.438"
   },
   "devDependencies": {
-    "esbuild": "^0.28.2"
+    "esbuild": "^0.28.2",
+    "playwright": "1.63.0",
+    "typescript": "5.9"
   }
 }
