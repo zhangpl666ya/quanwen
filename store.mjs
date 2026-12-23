@@ -178,11 +178,11 @@ function saveMarks(b) {
   b.rawMarks = text;
 }
 
-/** 加一条或换掉同编号的那条 */
-export const putItem = (b, item) => withLock(b.dir, () => {
+/** 加一条或换掉同编号的那条；where 是新加时放在第几个，不写就放最后 */
+export const putItem = (b, item, where = Infinity) => withLock(b.dir, () => {
   syncItems(b);
   const at = b.items.findIndex(i => i.id === item.id);
-  if (at >= 0) b.items[at] = item; else b.items.push(item);
+  if (at >= 0) b.items[at] = item; else b.items.splice(where, 0, item);
   saveItems(b);
 });
 

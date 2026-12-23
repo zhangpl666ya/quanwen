@@ -528,6 +528,28 @@ body.is-resizing { cursor: col-resize; user-select: none; }
 .warn-row > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .warn-row .op-btn { flex: none; color: var(--err); font-weight: 600; }
 
+/* 正在打开、没打开：盖在书页那一栏上 */
+.pane-note {
+  position: absolute;
+  z-index: 12;
+  top: 38%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: max-content;
+  max-width: min(420px, calc(100% - 48px));
+  padding: 18px 24px;
+  border: 1px solid var(--line-1);
+  border-radius: 14px;
+  background: var(--panel);
+  box-shadow: var(--lift);
+  color: var(--ink-2);
+  font-size: 13.5px;
+  text-align: center;
+}
+.pane-note p { margin: 0; overflow-wrap: anywhere; line-height: 1.6; }
+.pane-note.is-error p { color: var(--err); margin-bottom: 12px; }
+.pane-note .ask-actions { justify-content: center; }
+
 /* 问答列表滚动区 */
 .qa-scroll {
   position: relative;
@@ -591,6 +613,8 @@ body.is-resizing { cursor: col-resize; user-select: none; }
   box-shadow: var(--shadow-soft);
   z-index: 3;
 }
+/* 正在回答、人又翻到上面去了：按钮带上朱红，点了接着跟 */
+.to-bottom.is-live { color: var(--mark-owner); border-color: var(--mark-owner); }
 .to-bottom svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .to-bottom:hover { color: var(--ink-1); background: var(--panel); }
 
@@ -604,6 +628,8 @@ article.qa-item {
   border-radius: 10px;
   transition: background 300ms ease, box-shadow 300ms ease;
 }
+/* 看不见的问答不参与排版：几百条带公式的回答有十几万个小块，全算一遍每一帧都要几十毫秒。高度先估着，画过一次就记住 */
+article.qa-item { content-visibility: auto; contain-intrinsic-size: auto 420px; }
 article.qa-item:last-child { border-bottom: 0; margin-bottom: 0; min-height: calc(100% - 12px); }
 article.qa-item.is-highlight {
   animation: card-pulse 1.3s ease;

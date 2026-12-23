@@ -61,9 +61,8 @@ export async function start(t, h, { pdf = h.pdf, env = {} } = {}) {
 let browser = null;
 /** 真浏览器开一个窗口；测试文件里所有用例共用一个浏览器 */
 export async function openPage(t, url, opts = {}) {
-  const { chromium } = await import('playwright');
-  browser ??= await chromium.launch();
-  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, ...opts });
+  browser ??= import('playwright').then(({ chromium }) => chromium.launch()); // 几条一起跑也只开一个
+  const ctx = await (await browser).newContext({ viewport: { width: 1280, height: 800 }, ...opts });
   t.after(() => ctx.close());
   const page = await ctx.newPage();
   page.errors = [];
@@ -72,7 +71,7 @@ export async function openPage(t, url, opts = {}) {
   await page.waitForSelector('.pdf-page canvas');
   return page;
 }
-export const closeBrowser = () => browser?.close();
+export const closeBrowser = async () => (await browser)?.close();
 
 /** 在第一张看得见的书页上画一笔（0–1 的坐标） */
 export async function draw(page, pts, n = 1) {

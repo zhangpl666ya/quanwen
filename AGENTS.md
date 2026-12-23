@@ -77,7 +77,7 @@ node qw.mjs rm 3f2a9c1e-8d4b-4c57-9f0e-1a2b3c4d5e6f     # 撤掉自己加的，�
 
 | 文件 | 内容 |
 | --- | --- |
-| `书名-<10 位>/记录.jsonl` | 问答，一行一条 JSON：`id` `page` `anchor` `q` `a` `at`，可能有 `partial` `by` `replyTo` |
+| `书名-<10 位>/记录.jsonl` | 问答，一行一条 JSON：`id` `page` `anchor` `q` `a` `at`，可能有 `partial` `by` `replyTo` `model` |
 | `书名-<10 位>/标注.json` | `{ "marks": [{ "id", "page", "inner" 或 "quote", 可能有 "at" "by" "note" }], "off": [擦掉了圈的问答编号] }` |
 | `书名-<10 位>/<编号>.webp` | 那条问答的圈图 |
 | `书名-<10 位>/问答.md` | 由记录生成，改了也会被重新生成盖掉 |
@@ -89,5 +89,6 @@ node qw.mjs rm 3f2a9c1e-8d4b-4c57-9f0e-1a2b3c4d5e6f     # 撤掉自己加的，�
 
 - `npm ci`，`npm run build`（改了 `src/` 必须重新构建），`npm run types`，`npm test`。
 - 测试只用 `QW_MOCK_CLAUDE=1` 的假回答和 `test/pdf.mjs` 现做的 PDF，`QW_DATA` 指到临时目录。不要拿 `数据/` 里真实的书和笔记试。
-- `server.mjs` 本地服务，`store.mjs` 读写“数据”目录（所有写入都走它），`link.mjs` 找到开着的窗口，`qw.mjs` 命令行，`src/page.ts` 页面，`src/pdf-tool.ts` PDF 那一栏。
+- `server.mjs` 本地服务，`store.mjs` 读写“数据”目录（所有写入都走它），`link.mjs` 找到开着的窗口，`qw.mjs` 命令行，`src/page.ts` 页面，`src/pdf-tool.ts` PDF 那一栏，`src/stream.ts` 边出边画的回答。
+- 动了页面的滚动、画线或回答显示，跑一次 `node test/perf.mjs`（500 页加 300 条问答），这三样不该有超过 50 毫秒的长任务。
 - “数据”里只加可选字段，旧数据要能直接打开。服务只听 127.0.0.1，网页安全策略不放宽，不加运行时依赖。

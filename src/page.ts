@@ -4,11 +4,43 @@ import { marked } from 'marked';
 import katex from 'marked-katex-extension';
 import { activate, type OutlineNode, type PdfMode } from './pdf-tool';
 import strings from './strings.json';
+import { streamInto } from './stream';
 
 marked.use(katex({ throwOnError: false, nonStandard: true }));
 
 const $ = <T extends HTMLElement>(q: string) => document.querySelector(q) as T;
 const key = new URLSearchParams(location.search).get('k') ?? '';
+/** 左栏的“正在打开…”和“没打开，为什么”。点了立刻就有，不等服务回话 */
+function showPane(text: string, ...actions: [label: string, run: () => void][]) {
+  const p = document.createElement('p');
+  p.textContent = text;
+  const row = document.createElement('div');
+  row.className = 'ask-actions';
+  for (const [i, [label, run]] of actions.entries()) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = i ? 'ghost-btn' : 'primary-btn';
+    btn.textContent = label;
+    btn.onclick = run;
+    row.append(btn);
+  }
+  paneNote.replaceChildren(p, row);
+  paneNote.classList.toggle('is-error', actions.length > 0);
+  paneNote.hidden = false;
+}
+const hidePane = () => { paneNote.hidden = true; };
+const whyNot = (e: unknown) => (e instanceof TypeError ? '连不上圈问的服务' : (e as Error).message);
+async function bootState(): Promise<AppState> {
+  try {
+    const r = await call('/state');
+    if (!r.ok) throw new Error(r.status === 403 ? '钥匙不对，请从“打开圈问”重新打开' : (await r.text()) || String(r.status));
+    return await r.json();
+  } catch (e) {
+    showPane(`圈问没打开：${whyNot(e)}`, ['重试', () => location.reload()]);
+    return new Promise(() => {}); // 停在这里，等人点重试
+  }
+}
+
 /** 这个窗口的编号：自己改的不用再推回来 */
 const client = crypto.randomUUID();
 const call = (path: string, init: RequestInit = {}) => {
@@ -56,12 +88,15 @@ interface AppState {
 interface Change { add?: Mark[]; remove?: string[]; hide?: string[]; show?: string[] }
 
 // ── 全局状态 ──
-let app: AppState = await (await call('/state')).json();
+const paneNote = $('#pane-note');
+let app: AppState = await bootState();
 let items: Item[] = [];
 let marks: Mark[] = [];
 const off = new Set<string>();
-const undos: Change[] = [];
-const redos: Change[] = [];
+/** 一步撤销：标注的改动（同一划 gesture 的并成一步），或者删掉、放回一条问答 */
+type Step = { change: Change; gesture?: number } | { restore: Item } | { remove: Item };
+const undos: Step[] = [];
+const redos: Step[] = [];
 const seen = new Set<number>();
 let outline: OutlineNode[] = [];
 let currentPage = 1;
@@ -113,6 +148,7 @@ const askForm = $<HTMLFormElement>('#ask');
 const askCtxEl = $('#ask-ctx');
 const askLookEl = $('#ask-look');
 const askQuoteEl = $('#ask-quote');
+const askHint = $('.ask-hint');
 const askText = $<HTMLTextAreaElement>('#ask-text');
 const lightbox = $('#lightbox');
 const lightboxImg = $<HTMLImageElement>('#lightbox-img');
@@ -206,16 +242,26 @@ function applyTheme(s: Settings) {
   }
 }
 
-async function updateSettings(patch: Partial<Settings>) {
-  app.settings = { ...app.settings, ...patch };
-  applyTheme(app.settings);
+async function updateSettings(patch: Partial<Settings>, done?: string) {
+  const old = app.settings;
+  applyTheme({ ...old, ...patch });
   try {
     const r = await call('/settings', { method: 'POST', body: JSON.stringify(patch) });
-    if (r.ok) {
-      const data = await r.json();
-      if (data.settings) { app.settings = data.settings; applyTheme(app.settings); }
-    }
-  } catch { /* ignore */ }
+    if (!r.ok) throw new Error((await r.text()) || String(r.status));
+    takeSettings((await r.json()).settings);
+    clearWarn('settings');
+    if (done) toast(done);
+  } catch (e) {
+    applyTheme(old);
+    settingsPop.hidden = true; // 不挡住下面的提醒
+    settingsBtn.setAttribute('aria-expanded', 'false');
+    showWarn('settings', `设置没存上（${whyNot(e)}），还是原来的。`, ['重试', () => void updateSettings(patch, done)], ['算了', () => clearWarn('settings')]);
+  }
+}
+function takeSettings(now: Settings) {
+  if (now.model !== app.settings.model || now.effort !== app.settings.effort) seen.clear(); // 换了就是新的对话，图要重新带
+  app.settings = now;
+  applyTheme(now);
 }
 
 // ── 可拖动分隔线 ──
@@ -259,7 +305,7 @@ const markRef = (m: Mark) => (m.by === 'ai'
   : { id: m.id, anchor: markAnchor(m), by: 'owner' as const, audience: 'self' as const, version: 1 });
 const anchors = () => [
   ...marks.map(markRef),
-  ...items.filter(i => i.anchor && !off.has(i.id)).map(i => ({ id: i.id, anchor: itemAnchor(i), by: i.by === 'ai' ? 'ling' as const : 'owner' as const, audience: 'ling' as const, version: 1, tag: tagOf(i), note: i.q })),
+  ...items.map((i, n) => [i, String(n + 1)] as const).filter(([i]) => i.anchor && !off.has(i.id)).map(([i, tag]) => ({ id: i.id, anchor: itemAnchor(i), by: i.by === 'ai' ? 'ling' as const : 'owner' as const, audience: 'ling' as const, version: 1, tag, note: i.q })),
 ];
 
 function inverseOf(c: Change): Change {
@@ -287,16 +333,20 @@ function applyChange(c: Change) {
   c.show?.forEach(id => off.delete(id));
 }
 
-function change(c: Change, mode: 'new' | 'undo' | 'redo' = 'new') {
-  const inv = inverseOf(c);
-  if (mode === 'new') { undos.push(inv); redos.length = 0; }
-  else if (mode === 'undo') redos.push(inv);
-  else if (mode === 'redo') undos.push(inv);
+function change(c: Change, mode: 'new' | 'undo' | 'redo' = 'new', gesture?: number) {
+  const step = { change: inverseOf(c), gesture };
+  if (mode === 'new') {
+    const last = undos.at(-1);
+    if (gesture !== undefined && last && 'change' in last && last.gesture === gesture) {
+      last.change = { add: [...(step.change.add ?? []), ...(last.change.add ?? [])], show: [...(step.change.show ?? []), ...(last.change.show ?? [])] };
+    } else undos.push(step);
+    redos.length = 0;
+  } else (mode === 'undo' ? redos : undos).push(step);
 
   localRev++;
   applyChange(c);
   syncRingButtons();
-  tool.setUndoState(undos.length > 0, redos.length > 0);
+  syncUndo();
   renderMarksTab();
 
   unsaved.push({ ...c, bookId: app.bookId });
@@ -330,18 +380,27 @@ function saveMarks(): Promise<boolean> {
 }
 addEventListener('beforeunload', e => { if (unsaved.length) e.preventDefault(); });
 
-function doUndo() {
-  const c = undos.pop();
-  if (!c) return;
-  void tool.update({ anchors: change(c, 'undo') });
-  toast('已撤销');
+const syncUndo = () => tool.setUndoState(undos.length > 0, redos.length > 0);
+let stepping = false;
+async function step(from: Step[], back: Step[], mode: 'undo' | 'redo') {
+  if (stepping) return;
+  const s = from.pop();
+  if (!s) return;
+  const say = mode === 'undo' ? '已撤销' : '已重做';
+  if ('change' in s) {
+    void tool.update({ anchors: change(s.change, mode) });
+    toast(say);
+    return;
+  }
+  stepping = true;
+  try {
+    const item = 'restore' in s ? s.restore : s.remove;
+    const ok = 'restore' in s ? await restoreItem(item) : await dropItem(item);
+    if (ok) { back.push('restore' in s ? { remove: item } : { restore: item }); toast(say); } else from.push(s);
+  } finally { stepping = false; syncUndo(); }
 }
-function doRedo() {
-  const c = redos.pop();
-  if (!c) return;
-  void tool.update({ anchors: change(c, 'redo') });
-  toast('已重做');
-}
+const doUndo = () => void step(undos, redos, 'undo');
+const doRedo = () => void step(redos, undos, 'redo');
 
 // ── 圈完浮出小框 ──
 let mouse = { x: innerWidth * 0.4, y: innerHeight * 0.4 };
@@ -351,6 +410,13 @@ let asking: { anchor: any; page: number; lookId: string } | null = null;
 let justOpenedAsk = 0;
 
 addEventListener('pointerup', e => { mouse = { x: e.clientX, y: e.clientY }; }, true);
+
+// 打了一半的问题按书留着：点到外面、按 Esc、换书、刷新都还在；问出去或点“取消”才清掉
+const draftKey = (which: 'ask' | 'more') => `qw:draft:${which}:${app.bookId}`;
+const loadDraft = (which: 'ask' | 'more') => sessionStorage.getItem(draftKey(which)) ?? '';
+function saveDraft(which: 'ask' | 'more', text: string) {
+  if (text.trim()) sessionStorage.setItem(draftKey(which), text); else sessionStorage.removeItem(draftKey(which));
+}
 
 function closeAsk(cancelLookReq = true) {
   if (askForm.hidden) return;
@@ -382,8 +448,8 @@ function popup(anchor: any, page: number) {
   const lookId = crypto.randomUUID();
   asking = { anchor, page, lookId };
   justOpenedAsk = Date.now();
-  askText.value = '';
-  askText.style.height = 'auto';
+  askText.value = loadDraft('ask');
+  askHint.textContent = askText.value ? '上次没问完的还在 · Enter 问' : 'Enter 问 · Esc 收起';
 
   const isText = anchor.kind === 'text';
   askCtxEl.textContent = `第 ${page} 页 · ${isText ? '选中文字' : '圈选区域'}`;
@@ -397,6 +463,7 @@ function popup(anchor: any, page: number) {
   askLookEl.hidden = true;
   askLookEl.classList.remove('is-ready');
   askForm.hidden = false;
+  autoGrow(askText, 120);
   positionAsk();
   askText.focus();
 
@@ -418,21 +485,24 @@ function popup(anchor: any, page: number) {
   return new Promise<null>(r => { settle = r; });
 }
 
-$('#cancel').onclick = () => closeAsk(true);
-askForm.onsubmit = e => {
-  e.preventDefault();
+$('#cancel').onclick = () => { saveDraft('ask', ''); closeAsk(true); };
+function submitAsk(q: string) {
   const at = asking;
-  const q = askText.value.trim() || '讲讲这里';
   closeAsk(false);
   if (at) void send(q, at.page, at.anchor, at.lookId);
+}
+askForm.onsubmit = e => {
+  e.preventDefault();
+  const q = askText.value.trim() || '讲讲这里';
+  saveDraft('ask', '');
+  submitAsk(q);
 };
 $('#ask-chips').addEventListener('click', e => {
   const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-q]');
   if (!btn || !asking) return;
-  askText.value = btn.dataset.q!;
-  askForm.requestSubmit();
+  submitAsk(btn.dataset.q!); // 自己打了一半的留着，下次圈的时候还在
 });
-askText.addEventListener('input', () => autoGrow(askText, 120));
+askText.addEventListener('input', () => { autoGrow(askText, 120); saveDraft('ask', askText.value); });
 
 // 点击弹窗外关闭 #ask 和弹层
 addEventListener('pointerdown', e => {
@@ -454,10 +524,10 @@ const tool = activate({
   t: (k, vars) => ((strings as Record<string, string>)[k] ?? k).replace(/\{(\w+)\}/g, (_, n) => String(vars?.[n] ?? '')),
   point: a => popup(a, Number(a.page)),
   mine: (page, inner) => change({ add: [{ id: crypto.randomUUID(), page, inner, at: new Date().toISOString() }] }, 'new'),
-  erase: ids => change({
+  erase: (ids, gesture) => change({
     remove: ids.filter(id => marks.some(m => m.id === id)),
     hide: ids.filter(id => items.some(i => i.id === id)),
-  }, 'new'),
+  }, 'new', gesture),
   store: {
     get: async () => app.place,
     put: (_k, place) => call('/place', { method: 'POST', body: JSON.stringify({ ...(place as object), bookId: app.bookId }), keepalive: true }),
@@ -477,6 +547,7 @@ const tool = activate({
   onTocToggle() {
     const nextOpen = tocDrawer.hidden;
     tocDrawer.hidden = !nextOpen;
+    if (nextOpen) renderMarksTab();
     tool.setTocActive(nextOpen);
   },
   onUndo: doUndo,
@@ -514,6 +585,7 @@ for (const tab of tocDrawer.querySelectorAll<HTMLButtonElement>('.toc-tab')) {
     const showOutline = tab.dataset.tab === 'outline';
     tocOutlineEl.hidden = !showOutline;
     tocMarksEl.hidden = showOutline;
+    if (!showOutline) renderMarksTab();
   };
 }
 
@@ -570,11 +642,13 @@ function highlightTocPage(page: number) {
   best?.classList.add('is-cur');
 }
 
+/** 每一行画的是什么；没变的行原样留着 */
+const markRows = new Map<string, { el: HTMLButtonElement; sign: string }>();
 function renderMarksTab() {
-  tocMarksEl.replaceChildren();
+  if (tocDrawer.hidden || tocMarksEl.hidden) return; // 没在看：打开的时候再画
   const rows: { page: number; type: 'qa' | 'self' | 'ai'; tag: string; text: string; id: string; anchor: any }[] = [];
-  for (const i of items) {
-    rows.push({ page: i.page, type: 'qa', tag: tagOf(i), text: i.q, id: i.id, anchor: itemAnchor(i) ?? { kind: 'page', page: i.page } });
+  for (const [n, i] of items.entries()) {
+    rows.push({ page: i.page, type: 'qa', tag: String(n + 1), text: i.q, id: i.id, anchor: itemAnchor(i) ?? { kind: 'page', page: i.page } });
   }
   const selfByPage = new Map<number, Mark[]>();
   for (const m of marks) {
@@ -592,10 +666,19 @@ function renderMarksTab() {
     empty.className = 'toc-empty';
     empty.textContent = '还没有提问或标注。\n用红笔圈问，或用蓝笔随手勾画。';
     empty.style.whiteSpace = 'pre-line';
-    tocMarksEl.append(empty);
+    tocMarksEl.replaceChildren(empty);
+    markRows.clear();
     return;
   }
-  for (const r of rows) {
+  tocMarksEl.querySelector('.toc-empty')?.remove();
+  const gone = new Set(markRows.keys());
+  rows.forEach((r, at) => {
+    const rowKey = r.type === 'self' ? `self-${r.page}` : r.id;
+    const sign = JSON.stringify([r.tag, r.text, r.page, r.id]);
+    gone.delete(rowKey);
+    const old = markRows.get(rowKey);
+    if (old?.sign === sign) { if (tocMarksEl.children[at] !== old.el) tocMarksEl.insertBefore(old.el, tocMarksEl.children[at] ?? null); return; }
+
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'mark-row';
@@ -613,13 +696,16 @@ function renderMarksTab() {
       tool.anchors.reveal({ id: r.id, anchor: r.anchor, by: r.type === 'ai' ? 'ling' : 'owner', audience: r.type === 'self' ? 'self' : 'ling', version: 1 });
       if (r.type === 'qa') jumpToCard(r.id);
     };
-    tocMarksEl.append(btn);
-  }
+    if (old) old.el.replaceWith(btn);
+    markRows.set(rowKey, { el: btn, sign });
+    if (tocMarksEl.children[at] !== btn) tocMarksEl.insertBefore(btn, tocMarksEl.children[at] ?? null);
+  });
+  for (const k of gone) { markRows.get(k)!.el.remove(); markRows.delete(k); }
 }
 
 // ── 问答渲染与交互 ──
 function enhanceCodeBlocks(container: HTMLElement) {
-  for (const pre of container.querySelectorAll('pre')) {
+  for (const pre of container.matches('pre') ? [container] : container.querySelectorAll('pre')) {
     if (pre.querySelector('.code-copy')) continue;
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -647,6 +733,7 @@ lightbox.onclick = e => { if (e.target === lightbox) lightbox.hidden = true; };
 const cardOf = (id: string) => listEl.querySelector<HTMLElement>(`article.qa-item[data-id="${CSS.escape(id)}"]`);
 
 function jumpToCard(id: string) {
+  fillBody(id);
   const card = cardOf(id);
   if (!card) return;
   if (card.hidden) {
@@ -655,21 +742,44 @@ function jumpToCard(id: string) {
     searchInput.value = '';
     applyFilters();
   }
-  card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  follow = false;
+  const far = Math.abs(card.getBoundingClientRect().top - qaScroll.getBoundingClientRect().top) > qaScroll.clientHeight * 1.5;
+  if (!far) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  else {
+    // 远的直接到：没画过的卡片高度是估的，到了以后画出来会变，接着对准几帧
+    let n = 0;
+    const align = () => { card.scrollIntoView({ block: 'start' }); if (++n < 4) requestAnimationFrame(align); };
+    align();
+  }
   card.classList.remove('is-highlight');
   void card.offsetWidth;
   card.classList.add('is-highlight');
 }
 
 function updateTagNumbers() {
-  for (const item of items) {
-    const card = cardOf(item.id);
-    const tag = card?.querySelector('.meta-tag');
-    if (tag) tag.textContent = tagOf(item);
+  const at = new Map(items.map((i, n) => [i.id, String(n + 1)]));
+  for (const card of listEl.children as Iterable<HTMLElement> & HTMLCollection) {
+    const tag = card.querySelector('.meta-tag'), n = at.get((card as HTMLElement).dataset.id!);
+    if (tag && n && tag.textContent !== n) tag.textContent = n;
   }
 }
 
-function buildCard(i: Item): { el: HTMLElement; body: HTMLDivElement; cropHost: HTMLDivElement } {
+// 几百条回答不在一口气里排版：先摆好卡片，正文趁空闲一条条填，从最新的往回填
+const lateBodies = new Map<string, () => void>();
+let filling = false;
+function fillBodies() {
+  if (filling) return;
+  filling = true;
+  const go = () => {
+    const end = performance.now() + 8;
+    while (lateBodies.size && performance.now() < end) fillBody([...lateBodies.keys()].at(-1)!);
+    if (lateBodies.size) setTimeout(go, 0); else filling = false;
+  };
+  setTimeout(go, 0);
+}
+function fillBody(id: string) { const f = lateBodies.get(id); lateBodies.delete(id); f?.(); }
+
+function buildCard(i: Item, late = false): { el: HTMLElement; body: HTMLDivElement; cropHost: HTMLDivElement } {
   const el = document.createElement('article');
   el.className = 'qa-item';
   el.dataset.id = i.id;
@@ -758,7 +868,7 @@ function buildCard(i: Item): { el: HTMLElement; body: HTMLDivElement; cropHost: 
   delBtn.className = 'op-btn is-danger';
   delBtn.textContent = '删除';
   delBtn.title = '删除这条问答';
-  delBtn.onclick = () => void removeItem(i, el);
+  delBtn.onclick = () => void removeItem(i);
 
   ops.append(copyBtn, retryBtn, delBtn);
   meta.append(ops);
@@ -799,10 +909,9 @@ function buildCard(i: Item): { el: HTMLElement; body: HTMLDivElement; cropHost: 
 
   const body = document.createElement('div');
   body.className = 'answer';
-  if (i.a) {
-    body.innerHTML = marked.parse(i.a) as string;
-    enhanceCodeBlocks(body);
-  }
+  const fill = () => { body.innerHTML = marked.parse(i.a) as string; enhanceCodeBlocks(body); };
+  if (i.a && late) { body.style.minHeight = '160px'; lateBodies.set(i.id, () => { body.style.minHeight = ''; fill(); }); }
+  else if (i.a) fill();
 
   el.append(meta, h, cropHost);
   if (quoteBlock) el.append(quoteBlock);
@@ -816,31 +925,58 @@ function showItem(i: Item) {
   return card;
 }
 
-async function removeItem(item: Item, cardEl: HTMLElement) {
+/** 从磁盘和页面上拿掉一条；没成功就留着并说明 */
+async function dropItem(item: Item): Promise<boolean> {
   const key = `del-${item.id}`;
-  cardEl.classList.add('is-removing');
+  cardOf(item.id)?.classList.add('is-removing');
   try {
-    if (answering?.id === item.id) await stopAnswer();
+    if (answering?.id === item.id) { await stopAnswer(); while (answering?.id === item.id) await new Promise(r => setTimeout(r, 20)); }
     const r = await call(`/items/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
     if (!r.ok && r.status !== 404) throw new Error((await r.text()) || String(r.status)); // 404：磁盘上本来就没有
   } catch (e) {
-    cardEl.classList.remove('is-removing');
-    const why = e instanceof TypeError ? '连不上圈问的服务' : (e as Error).message;
-    showWarn(key, `「${item.q.slice(0, 20)}」没删掉（${why}），它还在。`, ['重试', () => void removeItem(item, cardEl)], ['算了', () => clearWarn(key)]);
-    return;
+    cardOf(item.id)?.classList.remove('is-removing');
+    showWarn(key, `「${item.q.slice(0, 20)}」没删掉（${whyNot(e)}），它还在。`, ['重试', () => void removeItem(item)], ['算了', () => clearWarn(key)]);
+    return false;
   }
   clearWarn(key);
   localRev++;
-  const idx = items.findIndex(i => i.id === item.id);
-  if (idx >= 0) items.splice(idx, 1);
+  items = items.filter(i => i.id !== item.id);
   off.delete(item.id);
-  (cardOf(item.id) ?? cardEl).remove();
+  cardOf(item.id)?.remove();
+  syncList();
+  return true;
+}
+async function removeItem(item: Item) {
+  if (!await dropItem(item)) return;
+  undos.push({ restore: item });
+  redos.length = 0;
+  syncUndo();
+  toast('已删除这条问答', ['撤销', () => { const at = undos.findIndex(s => 'restore' in s && s.restore.id === item.id); if (at < 0) return; undos.push(...undos.splice(at, 1)); doUndo(); }]);
+}
+async function restoreItem(item: Item): Promise<boolean> {
+  try {
+    const r = await call(`/items/${encodeURIComponent(item.id)}/restore`, { method: 'POST' });
+    if (r.status === 404) { // 从来没写进过磁盘的（没问成的），放回页面上就行
+      item.local = true;
+      items.push(item);
+      listEl.append(buildCard(item).el);
+      syncList();
+    } else if (!r.ok) throw new Error((await r.text()) || String(r.status));
+    else await refreshNotes();
+    clearWarn('restore');
+    return true;
+  } catch (e) {
+    showWarn('restore', `「${item.q.slice(0, 20)}」没放回来（${whyNot(e)}）。`, ['重试', () => { clearWarn('restore'); doUndo(); }], ['算了', () => clearWarn('restore')]);
+    return false;
+  }
+}
+/** 问答多了少了以后，序号、筛选、标记、书页上的圈都跟上 */
+function syncList() {
   updateTagNumbers();
   updateFilterCounts();
   applyFilters();
   renderMarksTab();
   void tool.update({ anchors: anchors() });
-  toast('已删除这条问答');
 }
 
 // ── 筛选与搜索 ──
@@ -854,8 +990,9 @@ function updateFilterCounts() {
 function applyFilters() {
   const q = searchQuery.trim().toLowerCase();
   let shown = 0;
+  const cards = new Map([...listEl.children].map(el => [(el as HTMLElement).dataset.id, el as HTMLElement]));
   for (const item of items) {
-    const card = cardOf(item.id);
+    const card = cards.get(item.id);
     if (!card) continue;
     const matchPage = filterMode === 'all' || item.page === currentPage;
     const matchText = !q || item.q.toLowerCase().includes(q) || item.a.toLowerCase().includes(q);
@@ -898,12 +1035,42 @@ $('#no-match-reset').onclick = () => {
   applyFilters();
 };
 
-// 回到底部按钮
+// 人在底部就跟着新出的字走；往上翻了就不抢，用“回到底部”按钮接着跟
+let follow = true, lastTop = 0, lastHeight = 0;
+const fromBottom = () => qaScroll.scrollHeight - qaScroll.scrollTop - qaScroll.clientHeight;
+const selecting = () => { const s = getSelection(); return Boolean(s && !s.isCollapsed && listEl.contains(s.anchorNode)); };
+const syncToBottom = () => { toBottomBtn.hidden = fromBottom() < (busy ? 24 : 180) || items.length === 0; toBottomBtn.classList.toggle('is-live', busy); };
 qaScroll.addEventListener('scroll', () => {
-  const dist = qaScroll.scrollHeight - qaScroll.scrollTop - qaScroll.clientHeight;
-  toBottomBtn.hidden = dist < 180 || items.length === 0;
+  const top = qaScroll.scrollTop;
+  if (top > lastTop && fromBottom() < 8) follow = true;
+  else if (top < lastTop && (byHand() || qaScroll.scrollHeight === lastHeight)) follow = false; // 高度变了浏览器也会自己挪一点，那不算人翻的
+  lastTop = top;
+  lastHeight = qaScroll.scrollHeight;
+  syncToBottom();
 }, { passive: true });
-toBottomBtn.onclick = () => qaScroll.scrollTo({ top: qaScroll.scrollHeight, behavior: 'smooth' });
+let handAt = 0, onBar = false;
+const byHand = () => onBar || performance.now() - handAt < 500;
+const hand = () => { handAt = performance.now(); };
+qaScroll.addEventListener('wheel', e => { hand(); if (e.deltaY < 0 && qaScroll.scrollTop > 0) follow = false; }, { passive: true });
+qaScroll.addEventListener('touchmove', hand, { passive: true });
+qaScroll.addEventListener('pointerdown', e => { onBar = e.target === qaScroll && e.offsetX >= qaScroll.clientWidth; });
+addEventListener('pointermove', e => { if (onBar && !e.buttons) onBar = false; }, { passive: true });
+addEventListener('pointerup', () => { onBar = false; }, true);
+addEventListener('keydown', e => { if (/^(PageUp|PageDown|Home|End|Arrow|\s)/.test(e.key)) hand(); }, true);
+new ResizeObserver(() => {
+  if (follow && !selecting()) { qaScroll.scrollTop = qaScroll.scrollHeight; lastTop = qaScroll.scrollTop; }
+  lastHeight = qaScroll.scrollHeight;
+  syncToBottom();
+}).observe(listEl);
+toBottomBtn.onclick = () => { getSelection()?.removeAllRanges(); follow = true; qaScroll.scrollTo({ top: qaScroll.scrollHeight, behavior: busy ? 'auto' : 'smooth' }); };
+
+// 回答里的链接另开一页，不把圈问自己换走
+listEl.addEventListener('click', e => {
+  const a = (e.target as HTMLElement).closest<HTMLAnchorElement>('.answer a[href]');
+  if (!a) return;
+  e.preventDefault();
+  if (/^https?:/.test(a.href) && a.origin !== location.origin) window.open(a.href, '_blank', 'noopener');
+});
 
 // ── AI 图像预读与流式问答 ──
 const b64 = (u: Uint8Array) => new Promise<string>(r => {
@@ -939,6 +1106,7 @@ function setBusy(on: boolean) {
   busy = on;
   stopBtn.hidden = !on;
   sendBtn.hidden = on;
+  syncToBottom();
 }
 
 function errBox(text: string, item: Item, cardEl: HTMLElement) {
@@ -970,11 +1138,13 @@ async function streamAnswer(item: Item, cardEl: HTMLElement, body: HTMLDivElemen
   // 重答：新的答完整了才换掉旧的，中途停下、出错都退回旧的
   const old = { a: item.a, at: item.at, partial: item.partial };
   item.a = '';
-  let error = '', kept = false, saved = false, raf = 0;
+  let error = '', kept = false, saved = false;
+  lateBodies.delete(item.id);
+  body.style.minHeight = '';
+  const live = streamInto(body, enhanceCodeBlocks);
   cardEl.classList.remove('is-error');
   body.classList.remove('is-streaming');
   body.innerHTML = `<div class="thinking"><span class="thinking-dots"><i></i><i></i><i></i></span><span>正在看第 ${item.page} 页…</span></div>`;
-  cardEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
 
   try {
     let sentCrop: string | null = null;
@@ -1003,11 +1173,6 @@ async function streamAnswer(item: Item, cardEl: HTMLElement, body: HTMLDivElemen
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
     let buf = '';
-    const paint = () => {
-      raf = 0;
-      body.innerHTML = marked.parse(item.a) as string;
-      body.classList.add('is-streaming');
-    };
     const rd = res.body!.pipeThrough(new TextDecoderStream()).getReader();
     for (;;) {
       const { done, value } = await rd.read();
@@ -1020,7 +1185,7 @@ async function streamAnswer(item: Item, cardEl: HTMLElement, body: HTMLDivElemen
         const m = JSON.parse(l);
         if (m.text) {
           item.a += m.text;
-          raf ||= requestAnimationFrame(paint);
+          live.add(m.text);
         }
         if (m.fresh) seen.clear();
         if (m.saved) {
@@ -1042,14 +1207,13 @@ async function streamAnswer(item: Item, cardEl: HTMLElement, body: HTMLDivElemen
     seen.clear();
     error = me.stopped ? '已停止生成' : `没问成：${e instanceof TypeError ? '连不上圈问的服务' : (e as Error).message}`;
   } finally {
-    if (raf) cancelAnimationFrame(raf);
-    body.classList.remove('is-streaming');
-    if (error && old.a) {
+    const back = Boolean(error && old.a);
+    if (back) live.stop(); else live.end();
+    if (back) {
       Object.assign(item, old);
       error += '。原来的回答还在，没有动';
     } else if (error && !saved) item.partial = true;
-    body.innerHTML = item.a ? marked.parse(item.a) as string : '';
-    enhanceCodeBlocks(body);
+    if (back || !live.started) { body.innerHTML = item.a ? marked.parse(item.a) as string : ''; enhanceCodeBlocks(body); }
     if (error) body.append(errBox(error, item, cardEl));
     cardEl.classList.toggle('is-error', Boolean(error));
     syncMeta(item, cardEl);
@@ -1100,10 +1264,11 @@ moreForm.onsubmit = e => {
   const q = moreText.value.trim();
   if (!q) return;
   moreText.value = '';
+  saveDraft('more', '');
   moreText.style.height = 'auto';
   void send(q, currentPage, null);
 };
-moreText.addEventListener('input', () => autoGrow(moreText, 148));
+moreText.addEventListener('input', () => { autoGrow(moreText, 148); saveDraft('more', moreText.value); });
 
 for (const [form, box] of [[askForm, askText], [moreForm, moreText]] as const) {
   box.addEventListener('keydown', e => {
@@ -1147,14 +1312,7 @@ function renderRecent(container: HTMLElement) {
     btn.onclick = async () => {
       bookPop.hidden = true;
       if (b.id === app.bookId) return;
-      const r = await call('/switch-book', { method: 'POST', body: JSON.stringify({ id: b.id }) });
-      const data = await r.json();
-      if (r.ok && data.state) {
-        await applyBookState(data.state);
-        toast(`已切换到《${data.state.title}》`);
-      } else {
-        toast(data.error ?? '打不开这本书');
-      }
+      await openBook(b.title, () => call('/switch-book', { method: 'POST', body: JSON.stringify({ id: b.id }) }));
     };
     container.append(btn);
   }
@@ -1191,9 +1349,9 @@ for (const grp of settingsPop.querySelectorAll<HTMLElement>('[data-setting]')) {
     const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-val]');
     if (!btn) return;
     const val = btn.dataset.val!;
-    void updateSettings({ [settingKey]: val } as Partial<Settings>);
-    if (settingKey === 'model') toast(`已切换模型：${btn.textContent}`);
-    else if (settingKey === 'effort') toast(`思考深度：${btn.textContent}`);
+    const later = busy ? '，这一条答完后，下一问起用' : '';
+    void updateSettings({ [settingKey]: val } as Partial<Settings>,
+      settingKey === 'model' ? `已切换模型：${btn.textContent}${later}` : settingKey === 'effort' ? `思考深度：${btn.textContent}${later}` : undefined);
   });
 }
 invertToggle.addEventListener('change', () => {
@@ -1221,46 +1379,45 @@ $('#act-open-folder').onclick = async () => {
   await call('/open-folder', { method: 'POST' });
 };
 
-async function openBookFlow() {
+/** 打开、换书都走这里：马上显示正在打开；没成就说为什么、能重试，也能回到原来那本 */
+let opening = 0;
+async function openBook(name: string, ask: () => Promise<Response>, wait = `正在打开《${name}》…`) {
+  const me = ++opening;
   bookPop.hidden = true;
-  if (app.canPickFile) {
-    const r = await call('/open-book', { method: 'POST' });
-    const data = await r.json();
-    if (data.ok && data.state) {
-      await applyBookState(data.state);
-      toast(`已打开《${data.state.title}》`);
-      return;
-    }
-    if (data.cancelled) return;
+  showPane(wait);
+  try {
+    const r = await ask();
+    const text = await r.text();
+    let data: any; try { data = JSON.parse(text); } catch { data = { error: text }; }
+    if (me !== opening) return;
+    if (data.cancelled) { hidePane(); return; }
+    if (data.unsupported) { hidePane(); pickHere(); return; }
+    if (!r.ok || !data.state) throw new Error(data.error || String(r.status));
+    await applyBookState(data.state);
+  } catch (e) {
+    if (me !== opening) return;
+    showPane(`${name ? `《${name}》` : ''}没打开：${whyNot(e)}`, ['重试', () => void openBook(name, ask, wait)], [app.bookId ? '回到原来那本' : '算了', hidePane]);
   }
-  fileInput.value = '';
-  fileInput.click();
 }
-openPdfBtn.onclick = () => void openBookFlow();
-$('#welcome-open').onclick = () => void openBookFlow();
+const pickHere = () => { fileInput.value = ''; fileInput.click(); };
+function openBookFlow() {
+  bookPop.hidden = true;
+  if (!app.canPickFile) return pickHere();
+  void openBook('', () => call('/open-book', { method: 'POST' }), '在系统的窗口里选一个 PDF…');
+}
+openPdfBtn.onclick = openBookFlow;
+$('#welcome-open').onclick = openBookFlow;
 
 async function uploadPdfFile(file: File) {
   if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
     toast('请选择 PDF 文件');
     return;
   }
-  toast(`正在打开《${file.name.replace(/\.pdf$/i, '')}》…`);
-  try {
-    const r = await call('/upload-book', {
-      method: 'POST',
-      headers: { 'content-type': 'application/pdf', 'x-filename': encodeURIComponent(file.name) },
-      body: file,
-    });
-    const data = await r.json();
-    if (r.ok && data.state) {
-      await applyBookState(data.state);
-      toast(`已打开《${data.state.title}》`);
-    } else {
-      toast(data.error ?? '打开 PDF 失败');
-    }
-  } catch (e) {
-    toast(`打开失败：${(e as Error).message}`);
-  }
+  await openBook(file.name.replace(/\.pdf$/i, ''), () => call('/upload-book', {
+    method: 'POST',
+    headers: { 'content-type': 'application/pdf', 'x-filename': encodeURIComponent(file.name) },
+    body: file,
+  }));
 }
 
 fileInput.addEventListener('change', () => {
@@ -1292,8 +1449,12 @@ addEventListener('drop', e => {
 
 // ── 加载 / 切换整本书的状态 ──
 async function applyBookState(st: AppState) {
+  closeAsk(true);
   app = st;
   closeAiNote();
+  moreText.value = loadDraft('more');
+  autoGrow(moreText, 148);
+  if (st.bookId) showPane(`正在打开《${st.title}》…`);
   applyTheme(app.settings);
   items = [...st.items];
   marks = [...st.marks];
@@ -1311,8 +1472,17 @@ async function applyBookState(st: AppState) {
   document.title = st.title ? `${st.title} · 圈问` : '圈问';
   bookTitleEl.textContent = st.title || '打开一本 PDF';
 
+  lateBodies.clear();
+  follow = true;
   listEl.replaceChildren();
-  for (const i of items) showItem(i);
+  const mine = items; // 卡片也分几口气摆；最新的先出来
+  for (let end = mine.length; end > 0; end -= 40) {
+    const some = document.createDocumentFragment();
+    for (const i of mine.slice(Math.max(0, end - 40), end)) some.append(buildCard(i, true).el);
+    listEl.prepend(some);
+    if (end > 40) { await new Promise(r => setTimeout(r, 0)); if (app !== st) return; }
+  }
+  fillBodies();
   updateFilterCounts();
   applyFilters();
   renderOutlineTab();
@@ -1326,6 +1496,7 @@ async function applyBookState(st: AppState) {
   }
 
   if (!st.bookId) {
+    hidePane();
     noBookEl.hidden = false;
     $('#pdf').hidden = true;
     if (st.recent.length) {
@@ -1345,17 +1516,25 @@ async function applyBookState(st: AppState) {
   tool.resetPlace();
   void tool.update({ content: null, anchors: anchors(), error: null });
 
-  const bookRes = await call('/book');
+  await loadPdf(st);
   if (app !== st) return; // 又换了一本
-  if (bookRes.ok) {
-    await tool.update({ content: new Uint8Array(await bookRes.arrayBuffer()), anchors: anchors(), error: null });
-  } else {
-    await tool.update({ error: { summary: await bookRes.text() } });
-  }
-
-  if (app !== st) return;
-  if (items.length) listEl.lastElementChild?.scrollIntoView();
   reportOpen();
+}
+
+async function loadPdf(st: AppState) {
+  showPane(`正在打开《${st.title}》…`);
+  let why = '';
+  try {
+    const r = await call('/book');
+    if (!r.ok) throw new Error((await r.text()) || String(r.status));
+    const content = new Uint8Array(await r.arrayBuffer());
+    if (app !== st) return;
+    await tool.update({ content, anchors: anchors(), error: null });
+    if (!tool.getPage().total) why = $('.pdf-note')?.textContent || '页面画不出来';
+  } catch (e) { why = whyNot(e); }
+  if (app !== st) return;
+  if (!why) return hidePane();
+  showPane(`《${st.title}》没打开：${why}`, ['重试', () => void loadPdf(st).then(reportOpen)], ['打开别的', openBookFlow]);
 }
 
 // ── 全局快捷键 ──
@@ -1476,7 +1655,7 @@ function announce(ids: string[]) {
     ['去看', () => { if (newItems[0]) jumpToCard(newItems[0].id); else tool.anchors.reveal(markRef(newMarks[0])); }],
     ['撤销', () => {
       if (newMarks.length) void tool.update({ anchors: change({ remove: newMarks.map(m => m.id) }) });
-      for (const i of newItems) { const el = cardOf(i.id); if (el) void removeItem(i, el); }
+      void (async () => { for (const i of newItems) await removeItem(i); })();
     }]);
 }
 
@@ -1511,8 +1690,10 @@ live.onopen = () => {
 };
 live.onerror = () => { lost ??= setTimeout(() => showWarn('server', '和圈问的服务断开了，新的标注和提问存不上。正在重连；一直连不上的话，请重新打开圈问。'), 2500); };
 live.onmessage = async e => {
-  const m = JSON.parse(e.data) as { type: string; rev: number; bookId?: string | null; page?: number | null; ai?: string[]; id?: string; quote?: string };
+  const m = JSON.parse(e.data) as { type: string; rev: number; bookId?: string | null; page?: number | null; ai?: string[]; id?: string; quote?: string; settings?: Settings };
   try {
+    if (m.type === 'fresh') { seen.clear(); return; }
+    if (m.type === 'settings') { takeSettings(m.settings!); return; }
     if (m.type === 'book' || (m.type === 'hello' && m.bookId !== app.bookId)) {
       bookReady = (async () => applyBookState(await (await call('/state')).json()))();
       await bookReady;

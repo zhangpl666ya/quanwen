@@ -133,7 +133,7 @@ test('窗口开着：AI 写入一秒内就地出现，不动滚动、不清正�
   const card = page.locator(`.qa-item[data-id="${a.json.entry.id}"]`);
   await card.waitFor({ state: 'attached', timeout: 1000 });
   assert.ok(Date.now() - t0 < 1000);
-  assert.match(await card.locator('.meta-ai').innerText(), /AI 加的/);
+  assert.match(await card.locator('.meta-ai').textContent(), /AI 加的/);
   assert.deepEqual(await scroll(), before);
   assert.equal(await page.inputValue('#more-text'), '打了一半的字');
   assert.equal(await page.evaluate(() => window.__same), true);
