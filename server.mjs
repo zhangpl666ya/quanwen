@@ -299,7 +299,7 @@ async function runMockStream(item, where) {
     if (item.q.includes('[[答到一半出错]]') && i === 3) return mine.end('假回答：答到一半出错');
     if (item.q.includes('[[没有回答]]')) return mine.end('假回答：没有回答');
     mine.text(c);
-    await new Promise(r => setTimeout(r, 35));
+    await new Promise(r => setTimeout(r, Number(process.env.QW_MOCK_DELAY ?? 35)));
   }
   if (turn === mine) mine.end(null);
 }

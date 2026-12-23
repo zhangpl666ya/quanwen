@@ -66,7 +66,7 @@ test('A1 一个字没答出来，问题本身也留着', async t => {
 });
 
 test('A1 页面上：重答停下后显示的还是原来的回答', async t => {
-  const h = home(t), s = await start(t, h);
+  const h = home(t), s = await start(t, h, { env: { QW_MOCK_DELAY: '250' } });
   await s.ask({ id: uuid(), q: '讲讲' });
   const page = await openPage(t, s.url);
   const body = page.locator('.qa-item .answer');
