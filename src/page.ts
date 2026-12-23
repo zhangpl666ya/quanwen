@@ -1680,7 +1680,7 @@ function reportOpen() {
 
 // ── 启动加载 & 保活 ──
 let bookReady = applyBookState(app);
-await bookReady;
+// 不等书加载完就连上：服务靠这条线知道窗口关了，连晚了，加载途中关掉窗口它就一直不退
 const live = new EventSource(`/alive?k=${encodeURIComponent(key)}&c=${client}`);
 let lost: ReturnType<typeof setTimeout> | null = null;
 live.onopen = () => {
@@ -1707,6 +1707,7 @@ live.onmessage = async e => {
       const h = await tool.anchors.locate({ kind: 'text', quote: m.quote, page: m.page });
       await call('/report', { method: 'POST', body: JSON.stringify({ name: `found-${m.id}`, value: Boolean(h) }) });
     } else if (m.type === 'notes' || (m.type === 'hello' && m.rev !== app.rev)) {
+      await bookReady;
       await refreshNotes();
       if (m.ai) announce(m.ai);
     }

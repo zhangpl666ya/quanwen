@@ -112,6 +112,17 @@ test('连接文件：开着就有，退出就删；残留的旧文件认得出�
   assert.ok(!fs.existsSync(link(h)));
 });
 
+test('书还没加载完就关掉窗口，服务也会退', async t => {
+  const h = home(t), s = await start(t, h, { env: { QW_KEEP_ALIVE: '', QW_QUIT_MS: '200' } });
+  const page = await openPage(t, (await start(t, home(t))).url); // 借一个窗口，头一次去 s 就卡在加载里
+  await page.route('**/book*', () => {}); // 一直加载不完
+  const loading = page.waitForRequest(r => r.url().includes('/book'));
+  await page.goto(s.url); await loading;
+  await page.waitForTimeout(300);
+  await page.close();
+  await until(() => s.proc.exitCode !== null, 6000, '窗口关了服务没退');
+});
+
 test('钥匙不会从命令行漏出来', async t => {
   const h = home(t), s = await start(t, h);
   await openPage(t, s.url);
