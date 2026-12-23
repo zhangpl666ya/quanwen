@@ -9,8 +9,11 @@ marked.use(katex({ throwOnError: false, nonStandard: true }));
 
 const $ = <T extends HTMLElement>(q: string) => document.querySelector(q) as T;
 const key = new URLSearchParams(location.search).get('k') ?? '';
+/** 这个窗口的编号：自己改的不用再推回来 */
+const client = crypto.randomUUID();
 const call = (path: string, init: RequestInit = {}) => {
   const headers = new Headers(init.headers);
+  headers.set('x-client', client);
   headers.set('x-key', key);
   return fetch(path, { ...init, headers });
 };
@@ -26,12 +29,18 @@ interface Item {
   cropUrl?: string;
   /** 没答完（停下了、出错了）；磁盘上也这么记 */
   partial?: boolean;
+  /** AI 从命令行加的 */
+  by?: 'ai';
+  replyTo?: string;
+  /** 还没写进磁盘，只在这个窗口里有 */
+  local?: boolean;
 }
-interface Mark { id: string; page: number; inner: any }
+interface Mark { id: string; page: number; inner?: any; at?: string; by?: 'ai'; quote?: string; note?: string }
 interface RecentBook { id: string; title: string; pdf: string; exists: boolean; page: number; count: number; openedAt: string }
 interface Settings { model: string; effort: string; theme: 'light' | 'warm' | 'dark'; pdfInvert: boolean }
 interface AppState {
   bookId: string | null;
+  rev: number;
   title: string;
   pdfPath: string;
   place: unknown;
@@ -60,6 +69,10 @@ let totalPages = 0;
 let filterMode: 'all' | 'page' = 'all';
 let searchQuery = '';
 let busy = false;
+/** 自己每改一次加一：正在取的 /notes 要是比它旧就重取 */
+let localRev = 0;
+/** 点过“知道了”的提醒，不再冒出来 */
+const dismissed = new Set<string>();
 /** 正在答的那一条；stopped：按了停止、删了它 */
 let answering: { id: string; stopped: boolean } | null = null;
 
@@ -109,7 +122,7 @@ const toastRoot = $('#toast-root');
 let toastHideTimer: ReturnType<typeof setTimeout> | null = null;
 let toastRemoveTimer: ReturnType<typeof setTimeout> | null = null;
 
-function toast(msg: string) {
+function toast(msg: string, ...actions: [label: string, run: () => void][]) {
   if (toastHideTimer !== null) clearTimeout(toastHideTimer);
   if (toastRemoveTimer !== null) clearTimeout(toastRemoveTimer);
   toastHideTimer = null;
@@ -120,6 +133,14 @@ function toast(msg: string) {
   el.textContent = msg;
   toastRoot.replaceChildren(el);
 
+  for (const [label, run] of actions) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = label;
+    btn.onclick = () => { el.remove(); run(); };
+    el.append(btn);
+  }
+
   toastHideTimer = setTimeout(() => {
     toastHideTimer = null;
     el.classList.add('is-leaving');
@@ -127,7 +148,7 @@ function toast(msg: string) {
       toastRemoveTimer = null;
       el.remove();
     }, 200);
-  }, 2000);
+  }, actions.length ? 12000 : 2000);
 }
 
 function autoGrow(ta: HTMLTextAreaElement, max = 148) {
@@ -230,9 +251,15 @@ splitter.addEventListener('dblclick', () => {
 
 // ── 锚点与撤销/重做 ──
 const tagOf = (i: Item) => String(items.indexOf(i) + 1);
+/** 选字问的、AI 引原文标的，都带上页码：只在那一页找，不翻整本 */
+const itemAnchor = (i: Item) => (i.anchor?.kind === 'text' ? { ...i.anchor, page: i.page } : i.anchor);
+const markAnchor = (m: Mark) => (m.quote && !m.inner ? { kind: 'text', quote: m.quote, page: m.page } : { kind: 'page', page: m.page, inner: m.inner });
+const markRef = (m: Mark) => (m.by === 'ai'
+  ? { id: m.id, anchor: markAnchor(m), by: 'ling' as const, audience: 'ling' as const, version: 1, tag: 'AI', note: m.note }
+  : { id: m.id, anchor: markAnchor(m), by: 'owner' as const, audience: 'self' as const, version: 1 });
 const anchors = () => [
-  ...marks.map(m => ({ id: m.id, anchor: { kind: 'page', page: m.page, inner: m.inner }, by: 'owner' as const, audience: 'self' as const, version: 1 })),
-  ...items.filter(i => i.anchor && !off.has(i.id)).map(i => ({ id: i.id, anchor: i.anchor, by: 'owner' as const, audience: 'ling' as const, version: 1, tag: tagOf(i), note: i.q })),
+  ...marks.map(markRef),
+  ...items.filter(i => i.anchor && !off.has(i.id)).map(i => ({ id: i.id, anchor: itemAnchor(i), by: i.by === 'ai' ? 'ling' as const : 'owner' as const, audience: 'ling' as const, version: 1, tag: tagOf(i), note: i.q })),
 ];
 
 function inverseOf(c: Change): Change {
@@ -253,36 +280,43 @@ function syncRingButtons() {
   }
 }
 
+function applyChange(c: Change) {
+  const drop = new Set([...(c.remove ?? []), ...(c.add ?? []).map(m => m.id)]);
+  marks = [...marks.filter(m => !drop.has(m.id)), ...(c.add ?? [])];
+  c.hide?.forEach(id => off.add(id));
+  c.show?.forEach(id => off.delete(id));
+}
+
 function change(c: Change, mode: 'new' | 'undo' | 'redo' = 'new') {
   const inv = inverseOf(c);
   if (mode === 'new') { undos.push(inv); redos.length = 0; }
   else if (mode === 'undo') redos.push(inv);
   else if (mode === 'redo') undos.push(inv);
 
-  marks = [...marks.filter(m => !c.remove?.includes(m.id)), ...(c.add ?? [])];
-  c.hide?.forEach(id => off.add(id));
-  c.show?.forEach(id => off.delete(id));
+  localRev++;
+  applyChange(c);
   syncRingButtons();
   tool.setUndoState(undos.length > 0, redos.length > 0);
   renderMarksTab();
 
-  unsaved.push(c);
+  unsaved.push({ ...c, bookId: app.bookId });
   void saveMarks();
   return anchors();
 }
 
 // 标注一笔一笔按顺序送；没送成的留在队里，点“重试”或下次再画时一起补上
-const unsaved: Change[] = [];
+const unsaved: (Change & { bookId: string | null })[] = [];
 let savingMarks: Promise<boolean> | null = null;
 function saveMarks(): Promise<boolean> {
   return savingMarks ??= (async () => {
     try {
       while (unsaved.length) {
-        const body = JSON.stringify({ ...unsaved[0], bookId: app.bookId });
+        const body = JSON.stringify(unsaved[0]);
         // keepalive 的请求体不能超过 64 KB，长笔迹会直接被浏览器拒掉
         const r = await call('/marks', { method: 'POST', body, keepalive: body.length < 20000 });
         if (!r.ok) throw Object.assign(new Error((await r.text()) || String(r.status)), { refused: r.status < 500 });
         unsaved.shift();
+        localRev++;
       }
       clearWarn('marks');
       return true;
@@ -419,7 +453,7 @@ addEventListener('pointerdown', e => {
 const tool = activate({
   t: (k, vars) => ((strings as Record<string, string>)[k] ?? k).replace(/\{(\w+)\}/g, (_, n) => String(vars?.[n] ?? '')),
   point: a => popup(a, Number(a.page)),
-  mine: (page, inner) => change({ add: [{ id: crypto.randomUUID(), page, inner }] }, 'new'),
+  mine: (page, inner) => change({ add: [{ id: crypto.randomUUID(), page, inner, at: new Date().toISOString() }] }, 'new'),
   erase: ids => change({
     remove: ids.filter(id => marks.some(m => m.id === id)),
     hide: ids.filter(id => items.some(i => i.id === id)),
@@ -436,8 +470,9 @@ const tool = activate({
     if (filterMode === 'page') applyFilters();
     highlightTocPage(page);
   },
-  onTagClick(id) {
-    jumpToCard(id);
+  onTagClick(id, at) {
+    const m = marks.find(x => x.id === id);
+    if (m) openAiNote(m, at); else jumpToCard(id);
   },
   onTocToggle() {
     const nextOpen = tocDrawer.hidden;
@@ -537,12 +572,13 @@ function highlightTocPage(page: number) {
 
 function renderMarksTab() {
   tocMarksEl.replaceChildren();
-  const rows: { page: number; type: 'qa' | 'self'; tag: string; text: string; id: string; anchor: any }[] = [];
+  const rows: { page: number; type: 'qa' | 'self' | 'ai'; tag: string; text: string; id: string; anchor: any }[] = [];
   for (const i of items) {
-    rows.push({ page: i.page, type: 'qa', tag: tagOf(i), text: i.q, id: i.id, anchor: i.anchor ?? { kind: 'page', page: i.page } });
+    rows.push({ page: i.page, type: 'qa', tag: tagOf(i), text: i.q, id: i.id, anchor: itemAnchor(i) ?? { kind: 'page', page: i.page } });
   }
   const selfByPage = new Map<number, Mark[]>();
   for (const m of marks) {
+    if (m.by === 'ai') { rows.push({ page: m.page, type: 'ai', tag: 'AI', text: m.note || m.quote || 'AI 加的标注', id: m.id, anchor: markAnchor(m) }); continue; }
     const arr = selfByPage.get(m.page) ?? [];
     arr.push(m);
     selfByPage.set(m.page, arr);
@@ -564,7 +600,7 @@ function renderMarksTab() {
     btn.type = 'button';
     btn.className = 'mark-row';
     const badge = document.createElement('span');
-    badge.className = `mark-badge${r.type === 'self' ? ' is-self' : ''}`;
+    badge.className = `mark-badge${r.type === 'qa' ? '' : ` is-${r.type}`}`;
     badge.textContent = r.tag;
     const txt = document.createElement('span');
     txt.className = 'mark-row-text';
@@ -574,7 +610,7 @@ function renderMarksTab() {
     pg.textContent = `P.${r.page}`;
     btn.append(badge, txt, pg);
     btn.onclick = () => {
-      tool.anchors.reveal({ id: r.id, anchor: r.anchor, by: 'owner', audience: r.type === 'self' ? 'self' : 'ling', version: 1 });
+      tool.anchors.reveal({ id: r.id, anchor: r.anchor, by: r.type === 'ai' ? 'ling' : 'owner', audience: r.type === 'self' ? 'self' : 'ling', version: 1 });
       if (r.type === 'qa') jumpToCard(r.id);
     };
     tocMarksEl.append(btn);
@@ -608,8 +644,10 @@ function openLightbox(src: string) {
 $('#lightbox-close').onclick = () => { lightbox.hidden = true; };
 lightbox.onclick = e => { if (e.target === lightbox) lightbox.hidden = true; };
 
+const cardOf = (id: string) => listEl.querySelector<HTMLElement>(`article.qa-item[data-id="${CSS.escape(id)}"]`);
+
 function jumpToCard(id: string) {
-  const card = listEl.querySelector<HTMLElement>(`article.qa-item[data-id="${CSS.escape(id)}"]`);
+  const card = cardOf(id);
   if (!card) return;
   if (card.hidden) {
     filterMode = 'all';
@@ -625,7 +663,7 @@ function jumpToCard(id: string) {
 
 function updateTagNumbers() {
   for (const item of items) {
-    const card = listEl.querySelector<HTMLElement>(`article.qa-item[data-id="${CSS.escape(item.id)}"]`);
+    const card = cardOf(item.id);
     const tag = card?.querySelector('.meta-tag');
     if (tag) tag.textContent = tagOf(item);
   }
@@ -639,7 +677,7 @@ function buildCard(i: Item): { el: HTMLElement; body: HTMLDivElement; cropHost: 
 
   const revealThis = () => tool.anchors.reveal({
     id: i.id,
-    anchor: i.anchor ?? { kind: 'page', page: i.page },
+    anchor: itemAnchor(i) ?? { kind: 'page', page: i.page },
     by: 'owner',
     audience: 'ling',
     version: 1,
@@ -665,6 +703,14 @@ function buildCard(i: Item): { el: HTMLElement; body: HTMLDivElement; cropHost: 
   partialEl.title = '停下了或出错了，点“重答”可以重新问';
   partialEl.hidden = !i.partial;
   meta.append(partialEl);
+  if (i.by === 'ai') {
+    const ai = document.createElement('span');
+    ai.className = 'meta-ai';
+    const to = items.find(x => x.id === i.replyTo);
+    ai.textContent = to ? `AI 加的 · 接着 ${tagOf(to)}` : 'AI 加的';
+    ai.title = '由外面的 AI 通过命令行加上的，不要的话点“删除”';
+    meta.append(ai);
+  }
 
   const timeStr = formatTime(i.at);
   if (timeStr) {
@@ -784,10 +830,11 @@ async function removeItem(item: Item, cardEl: HTMLElement) {
     return;
   }
   clearWarn(key);
-  const idx = items.indexOf(item);
+  localRev++;
+  const idx = items.findIndex(i => i.id === item.id);
   if (idx >= 0) items.splice(idx, 1);
   off.delete(item.id);
-  cardEl.remove();
+  (cardOf(item.id) ?? cardEl).remove();
   updateTagNumbers();
   updateFilterCounts();
   applyFilters();
@@ -808,7 +855,7 @@ function applyFilters() {
   const q = searchQuery.trim().toLowerCase();
   let shown = 0;
   for (const item of items) {
-    const card = listEl.querySelector<HTMLElement>(`article.qa-item[data-id="${CSS.escape(item.id)}"]`);
+    const card = cardOf(item.id);
     if (!card) continue;
     const matchPage = filterMode === 'all' || item.page === currentPage;
     const matchText = !q || item.q.toLowerCase().includes(q) || item.a.toLowerCase().includes(q);
@@ -978,6 +1025,8 @@ async function streamAnswer(item: Item, cardEl: HTMLElement, body: HTMLDivElemen
         if (m.fresh) seen.clear();
         if (m.saved) {
           saved = true;
+          localRev++;
+          delete item.local;
           item.at = m.saved.at;
           item.partial = Boolean(m.saved.partial);
           item.hasCrop = Boolean(m.saved.hasCrop);
@@ -1025,7 +1074,8 @@ function syncMeta(item: Item, cardEl: HTMLElement) {
 async function send(q: string, page: number, anchor: any, lookId?: string) {
   if (filterMode === 'page' && page !== currentPage) filterMode = 'all';
   if (searchQuery) { searchQuery = ''; searchInput.value = ''; }
-  const item: Item = { id: crypto.randomUUID(), page, anchor, q, a: '' };
+  const item: Item = { id: crypto.randomUUID(), page, anchor, q, a: '', local: true };
+  localRev++;
   items.push(item);
   void tool.update({ anchors: anchors() });
   const { el, body, cropHost } = showItem(item);
@@ -1096,7 +1146,7 @@ function renderRecent(container: HTMLElement) {
     }
     btn.onclick = async () => {
       bookPop.hidden = true;
-      if (b.id === app.bookId || !(await readyToSwitch())) return;
+      if (b.id === app.bookId) return;
       const r = await call('/switch-book', { method: 'POST', body: JSON.stringify({ id: b.id }) });
       const data = await r.json();
       if (r.ok && data.state) {
@@ -1171,16 +1221,8 @@ $('#act-open-folder').onclick = async () => {
   await call('/open-folder', { method: 'POST' });
 };
 
-/** 换书以前先把没存上的标注送完，不然就对不上书了 */
-async function readyToSwitch() {
-  if (!unsaved.length || await saveMarks()) return true;
-  toast('还有标注没存上，存好了再换书');
-  return false;
-}
-
 async function openBookFlow() {
   bookPop.hidden = true;
-  if (!(await readyToSwitch())) return;
   if (app.canPickFile) {
     const r = await call('/open-book', { method: 'POST' });
     const data = await r.json();
@@ -1202,7 +1244,6 @@ async function uploadPdfFile(file: File) {
     toast('请选择 PDF 文件');
     return;
   }
-  if (!(await readyToSwitch())) return;
   toast(`正在打开《${file.name.replace(/\.pdf$/i, '')}》…`);
   try {
     const r = await call('/upload-book', {
@@ -1252,6 +1293,7 @@ addEventListener('drop', e => {
 // ── 加载 / 切换整本书的状态 ──
 async function applyBookState(st: AppState) {
   app = st;
+  closeAiNote();
   applyTheme(app.settings);
   items = [...st.items];
   marks = [...st.marks];
@@ -1276,8 +1318,9 @@ async function applyBookState(st: AppState) {
   renderOutlineTab();
   renderMarksTab();
 
-  clearWarn();
-  st.notices.forEach((text, n) => showWarn(`notice-${n}`, text, ['知道了', () => clearWarn(`notice-${n}`)]));
+  for (const k of ['claude', 'save']) clearWarn(k);
+  for (const r of [...warnBar.querySelectorAll<HTMLElement>('[data-key^="notice"], [data-key^="del-"]')]) clearWarn(r.dataset.key);
+  showNotices(st.notices);
   if (!st.claudeAvailable) {
     showWarn('claude', '未检测到本机 Claude Code（claude 命令），PDF 阅读与标注仍可正常使用；问答需先安装并登录 Claude Code。', ['知道了', () => clearWarn('claude')]);
   }
@@ -1303,13 +1346,16 @@ async function applyBookState(st: AppState) {
   void tool.update({ content: null, anchors: anchors(), error: null });
 
   const bookRes = await call('/book');
+  if (app !== st) return; // 又换了一本
   if (bookRes.ok) {
     await tool.update({ content: new Uint8Array(await bookRes.arrayBuffer()), anchors: anchors(), error: null });
   } else {
     await tool.update({ error: { summary: await bookRes.text() } });
   }
 
+  if (app !== st) return;
   if (items.length) listEl.lastElementChild?.scrollIntoView();
+  reportOpen();
 }
 
 // ── 全局快捷键 ──
@@ -1370,6 +1416,117 @@ addEventListener('keydown', e => {
   }
 });
 
+// ── 外面有变化（AI 加的、别的窗口改的、别的程序写的）：就地对一遍，不刷新，不动滚动位置和正在打的字 ──
+interface Notes { bookId: string | null; rev: number; items: Item[]; marks: Mark[]; off: string[]; notices: string[] }
+const showNotices = (list: string[]) => list.forEach(text => { if (!dismissed.has(text)) showWarn(`notice-${text}`, text, ['知道了', () => { dismissed.add(text); clearWarn(`notice-${text}`); }]); });
+
+async function refreshNotes() {
+  for (;;) {
+    const at = localRev;
+    const n: Notes = await (await call('/notes')).json();
+    if (n.bookId !== app.bookId) return;
+    if (at !== localRev) continue; // 取的这会儿自己又改了，再取一次
+    applyNotes(n);
+    return;
+  }
+}
+
+function applyNotes(n: Notes) {
+  app.rev = n.rev;
+  marks = n.marks;
+  off.clear();
+  n.off.forEach(id => off.add(id));
+  for (const c of unsaved) if (c.bookId === n.bookId) applyChange(c);
+
+  const mine = new Map(items.map(i => [i.id, i]));
+  const next: Item[] = [];
+  for (const got of n.items) {
+    const old = mine.get(got.id);
+    mine.delete(got.id);
+    if (!old) { next.push(got); listEl.append(buildCard(got).el); continue; }
+    next.push(old);
+    if (answering?.id === old.id) continue;
+    delete old.local;
+    if (old.a === got.a && old.q === got.q && Boolean(old.partial) === Boolean(got.partial)) continue;
+    Object.assign(old, got, { partial: got.partial });
+    cardOf(old.id)?.replaceWith(buildCard(old).el);
+  }
+  for (const rest of mine.values()) {
+    if (rest.local || answering?.id === rest.id) next.push(rest); else cardOf(rest.id)?.remove();
+  }
+  items = next;
+  items.forEach((i, at) => { const el = cardOf(i.id); if (el && listEl.children[at] !== el) listEl.insertBefore(el, listEl.children[at] ?? null); });
+  updateTagNumbers();
+  syncRingButtons();
+  updateFilterCounts();
+  applyFilters();
+  renderMarksTab();
+  showNotices(n.notices);
+  void tool.update({ anchors: anchors() });
+}
+
+/** AI 刚加了东西：说一声在哪，能去看，能一下撤掉 */
+function announce(ids: string[]) {
+  const newItems = items.filter(i => ids.includes(i.id)), newMarks = marks.filter(m => ids.includes(m.id));
+  const first = newItems[0] ?? newMarks[0];
+  if (!first) return;
+  const n = newItems.length + newMarks.length;
+  const what = n > 1 ? `${n} 处内容` : newItems.length ? '一条回答' : '一处标注';
+  toast(`AI 在第 ${first.page} 页加了${what}`,
+    ['去看', () => { if (newItems[0]) jumpToCard(newItems[0].id); else tool.anchors.reveal(markRef(newMarks[0])); }],
+    ['撤销', () => {
+      if (newMarks.length) void tool.update({ anchors: change({ remove: newMarks.map(m => m.id) }) });
+      for (const i of newItems) { const el = cardOf(i.id); if (el) void removeItem(i, el); }
+    }]);
+}
+
+// AI 标注的说明：点书页上的“AI”标签看
+const aiNote = $('#ai-note');
+function closeAiNote() { aiNote.hidden = true; }
+function openAiNote(m: Mark, at: { x: number; y: number }) {
+  $('#ai-note-text').textContent = m.note || (m.quote ? `标出了：${m.quote}` : 'AI 在这里做了标注');
+  aiNote.hidden = false;
+  aiNote.style.left = `${Math.max(12, Math.min(at.x + 8, innerWidth - aiNote.offsetWidth - 12))}px`;
+  aiNote.style.top = `${Math.max(12, Math.min(at.y + 12, innerHeight - aiNote.offsetHeight - 12))}px`;
+  $('#ai-note-undo').onclick = () => { closeAiNote(); void tool.update({ anchors: change({ remove: [m.id] }) }); toast('已撤掉 AI 的这处标注'); };
+}
+addEventListener('pointerdown', e => { if (!aiNote.hidden && !aiNote.contains(e.target as Node)) closeAiNote(); }, true);
+
+/** 告诉服务端：窗口里现在是哪本、第几页（命令行在等这句） */
+function reportOpen() {
+  const { page, total } = tool.getPage();
+  void call('/report', { method: 'POST', body: JSON.stringify({ name: 'open', value: { bookId: app.bookId, page, total, ...(total ? {} : { error: $('.pdf-note')?.textContent || 'PDF 没打开' }) } }) }).catch(() => {});
+}
+
 // ── 启动加载 & 保活 ──
-await applyBookState(app);
-new EventSource(`/alive?k=${encodeURIComponent(key)}`);
+let bookReady = applyBookState(app);
+await bookReady;
+const live = new EventSource(`/alive?k=${encodeURIComponent(key)}&c=${client}`);
+let lost: ReturnType<typeof setTimeout> | null = null;
+live.onopen = () => {
+  if (lost) clearTimeout(lost);
+  lost = null;
+  clearWarn('server');
+  if (unsaved.length) void saveMarks();
+};
+live.onerror = () => { lost ??= setTimeout(() => showWarn('server', '和圈问的服务断开了，新的标注和提问存不上。正在重连；一直连不上的话，请重新打开圈问。'), 2500); };
+live.onmessage = async e => {
+  const m = JSON.parse(e.data) as { type: string; rev: number; bookId?: string | null; page?: number | null; ai?: string[]; id?: string; quote?: string };
+  try {
+    if (m.type === 'book' || (m.type === 'hello' && m.bookId !== app.bookId)) {
+      bookReady = (async () => applyBookState(await (await call('/state')).json()))();
+      await bookReady;
+    } else if (m.type === 'goto') {
+      await bookReady;
+      if (m.page) tool.goToPage(m.page, false);
+      reportOpen();
+    } else if (m.type === 'find') {
+      await bookReady;
+      const h = await tool.anchors.locate({ kind: 'text', quote: m.quote, page: m.page });
+      await call('/report', { method: 'POST', body: JSON.stringify({ name: `found-${m.id}`, value: Boolean(h) }) });
+    } else if (m.type === 'notes' || (m.type === 'hello' && m.rev !== app.rev)) {
+      await refreshNotes();
+      if (m.ai) announce(m.ai);
+    }
+  } catch (err) { console.error(err); }
+};

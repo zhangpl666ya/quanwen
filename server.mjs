@@ -6,7 +6,8 @@ import { createInterface } from 'node:readline';
 import * as fs from 'node:fs';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readJson, writeJsonAtomic, openStore, syncItems, syncMarks, putItem, removeItem, changeMarks, rebuildMarkdown, cropPath, hasCrop } from './store.mjs';
+import { readJson, writeJsonAtomic, openStore, syncItems, syncMarks, putItem, removeItem, changeMarks, rebuildMarkdown, cropPath, hasCrop, applyAi } from './store.mjs';
+import { findServer, writeLink, removeLink } from './link.mjs';
 
 const DEFAULT_MODEL = process.env.QW_MODEL ?? 'opus';
 const DEFAULT_EFFORT = process.env.QW_EFFORT ?? 'low';
@@ -52,6 +53,37 @@ process.on('uncaughtException', e => {
   if (isWin) windows("[void][Windows.Forms.MessageBox]::Show($top, $env:QW_TEXT, '圈问打不开')", { QW_TEXT: e.message });
   process.exit(1);
 });
+
+/** 开一个窗口。Windows 用 Edge 的应用窗口；QW_BROWSER 可以换成别的程序或一个 .mjs 脚本（地址是它的第一个参数） */
+let launchedAt = 0;
+function openWindow(url) {
+  launchedAt = Date.now();
+  const own = process.env.QW_BROWSER;
+  const [cmd, args] = own ? (/\.m?js$/.test(own) ? [process.execPath, [own, url]] : [own, [url]])
+    : isWin ? ['cmd.exe', ['/c', 'start', '', 'msedge', `--app=${url}`]]
+    : [process.platform === 'darwin' ? 'open' : 'xdg-open', [url]];
+  spawn(cmd, args, { windowsHide: true, detached: true, stdio: 'ignore' }).on('error', e => console.error('窗口没开成', e.message)).unref();
+}
+
+// ── 只许一个圈问在写 ──：已经开着就把这次要看的书交给它，自己退出
+{
+  const other = await findServer(data);
+  if (other.state === 'stuck') throw new Error(`圈问已经开着，但没有回应（进程 ${other.pid}）。请先在任务管理器里结束它，再打开。`);
+  if (other.state === 'live') {
+    if (process.argv[2]) {
+      const r = await other.call('/open', { pdf: resolve(process.argv[2]), force: true, wait: false });
+      if (!r.ok) { const text = await r.text(); let e; try { e = JSON.parse(text).error; } catch { e = text; } throw new Error(e); }
+    }
+    const { title, windows: n } = await (await other.call('/hello')).json();
+    let up = false;
+    if (n && isWin) {
+      try { up = windows("if ((New-Object -ComObject WScript.Shell).AppActivate($env:QW_TEXT)) { 'up' }", { QW_TEXT: title ? `${title} · 圈问` : '圈问' }) === 'up'; } catch { /* 那就再开一个 */ }
+    }
+    if (!up && !process.env.QW_NO_DIALOG) openWindow(other.url);
+    console.log('圈问已经开着，交给它了');
+    process.exit(0);
+  }
+}
 
 // ── 全局设置 ──
 const settingsFile = join(data, '设置.json');
@@ -150,11 +182,41 @@ function loadBook(pdfPath, customTitle) {
   return book;
 }
 
-/** 页面说的是哪本书就只动哪本：切书前后送到的请求不能落到另一本上 */
-const checkBook = id => {
-  if (!book) throw Object.assign(new Error('当前没有打开的 PDF'), { status: 409 });
-  if (id && id !== book.id) throw Object.assign(new Error('书已经切换了，这次改动没有写进新打开的书'), { status: 409 });
-};
+/** 说的是哪本书就只动哪本：切书前后送到的、AI 写给别的书的，都不能落到正开着的这本上 */
+function storeFor(id) {
+  if (book && (!id || id === book.id)) return book;
+  const dir = id && basename(String(id)) === id ? join(data, id) : '';
+  if (!dir || !fs.existsSync(join(dir, '书.json'))) throw Object.assign(new Error(id ? `没有这本书：${id}` : '当前没有打开的 PDF'), { status: id ? 404 : 409 });
+  return openStore(dir, readJson(join(dir, '书.json'), {}).title ?? id);
+}
+
+// ── 推给页面 ──：有变化就说一声，页面自己来取 /notes 对一遍。from 是谁改的，不用再告诉它
+const pages = new Set();
+let rev = 0;
+function tellPages(what, from) {
+  rev++;
+  for (const p of pages) if (!from || p.id !== from) p.res.write(`data: ${JSON.stringify({ rev, ...what })}\n\n`);
+}
+/** 等页面回一句（打开好了、原文找到了没有）；没窗口或等不到就是 null */
+const waits = new Map();
+const waitPage = (name, ms) => new Promise(done => {
+  const end = v => { clearTimeout(timer); waits.delete(name); done(v); };
+  const timer = setTimeout(end, ms, null);
+  waits.get(name)?.(null);
+  waits.set(name, end);
+});
+
+// 别的程序直接写了文件：停稳了（连着两次看都一样）就收进来
+let stamp = '', taken = '';
+setInterval(() => {
+  if (!book) return;
+  const now = book.id + [book.log, book.marksFile].map(p => { try { const s = fs.statSync(p); return `|${s.mtimeMs},${s.size}`; } catch { return '|'; } }).join('');
+  if (now === stamp && now !== taken) {
+    taken = now;
+    try { const n = book.notices.length, a = syncItems(book), b = syncMarks(book); if (a || b || book.notices.length !== n) tellPages({ type: 'notes' }); } catch (e) { console.error(e); }
+  }
+  stamp = now;
+}, 400).unref();
 
 function deleteItem(id) {
   if (!book) return false;
@@ -304,7 +366,7 @@ async function runMockStream(item, where) {
   if (turn === mine) mine.end(null);
 }
 
-async function answer(res, { item, where, images = [], crop, lookId, bookId }) {
+async function answer(res, { item, where, images = [], crop, lookId, bookId }, from) {
   const say = o => { if (!res.writableEnded) res.write(JSON.stringify(o) + '\n'); };
   if (!book || (bookId && bookId !== book.id)) { say({ error: book ? '书已经切换了' : '请先打开一本 PDF' }); return void res.end(); }
   if (!cropPath(book.dir, String(item?.id ?? ''))) { say({ error: '提问缺少编号' }); return void res.end(); }
@@ -323,6 +385,7 @@ async function answer(res, { item, where, images = [], crop, lookId, bookId }) {
       const done = { ...old, ...item, a, at: new Date().toISOString(), ...(error ? { partial: true } : {}) };
       if (crop) fs.writeFileSync(cropPath(curBook.dir, done.id), Buffer.from(crop, 'base64'));
       putItem(curBook, done);
+      if (book === curBook) tellPages({ type: 'notes' }, from);
       say({ saved: { id: done.id, at: done.at, partial: Boolean(error), hasCrop: hasCrop(curBook.dir, done.id) } });
     } catch (e) {
       console.error(e);
@@ -356,6 +419,13 @@ async function answer(res, { item, where, images = [], crop, lookId, bookId }) {
   else post(me, content);
 }
 
+const notesOf = b => {
+  syncItems(b);
+  syncMarks(b);
+  return { bookId: b.id, rev, items: b.items.map(i => ({ ...i, hasCrop: hasCrop(b.dir, i.id) })), marks: b.drawn.marks, off: b.drawn.off, notices: b.notices };
+};
+const place = b => readJson(b.placeFile, null);
+
 function getStatePayload() {
   const recent = listRecent();
   const base = {
@@ -364,21 +434,8 @@ function getStatePayload() {
     claudeAvailable: Boolean(claudeExe || mockClaude),
     canPickFile: isWin,
   };
-  if (!book) return { ...base, bookId: null, title: '', pdfPath: '', place: null, items: [], marks: [], off: [], notices: startNotice ? [startNotice] : [] };
-  syncItems(book);
-  syncMarks(book);
-  const enrichedItems = book.items.map(i => ({ ...i, hasCrop: hasCrop(book.dir, i.id) }));
-  return {
-    ...base,
-    bookId: book.id,
-    title: book.title,
-    pdfPath: book.pdf,
-    place: readJson(book.placeFile, null),
-    items: enrichedItems,
-    marks: book.drawn.marks,
-    off: book.drawn.off,
-    notices: book.notices,
-  };
+  if (!book) return { ...base, rev, bookId: null, title: '', pdfPath: '', place: null, items: [], marks: [], off: [], notices: startNotice ? [startNotice] : [] };
+  return { ...base, title: book.title, pdfPath: book.pdf, place: place(book), ...notesOf(book) };
 }
 
 // ── 网页 ──
@@ -422,10 +479,24 @@ const sendJson = (res, dataObj, status = 200) => {
 const API_EXACT = new Set([
   '/state', '/book', '/place', '/marks', '/look', '/cancel-look', '/ask', '/stop', '/alive',
   '/settings', '/open-book', '/switch-book', '/upload-book', '/open-folder', '/export-md', '/reset-session',
+  '/hello', '/notes', '/open', '/ai', '/report',
 ]);
 const isApiPath = pathname => API_EXACT.has(pathname) || pathname.startsWith('/crop/') || pathname.startsWith('/items/');
 
-let open = 0, quitting = null;
+// 最后一个窗口关掉就退出；退出时把连接文件带走
+const instance = randomUUID();
+const QUIT_MS = Number(process.env.QW_QUIT_MS ?? 8000);
+let quitting = null, address = '';
+const quitSoon = ms => {
+  if (process.env.QW_KEEP_ALIVE) return;
+  clearTimeout(quitting);
+  quitting = setTimeout(quit, ms);
+};
+const quit = () => { drop('关掉了'); process.exit(0); };
+process.on('exit', () => { try { removeLink(data, instance); } catch { /* 留下的旧文件认得出来 */ } });
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, quit);
+const canOpen = Boolean(process.env.QW_OPEN) || (isWin && !process.env.QW_PORT);
+
 const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://x');
@@ -435,6 +506,61 @@ const server = createServer(async (req, res) => {
 
     if (isApiPath(pathname) && (req.headers['x-key'] ?? url.searchParams.get('k')) !== key) {
       return void res.writeHead(403).end();
+    }
+
+    const from = req.headers['x-client'];
+    const changed = () => { for (const p of pages) if (p.id !== from) return tellPages({ type: 'notes' }, from); rev++; };
+
+    if (at === 'GET /hello') {
+      return sendJson(res, { app: 'quanwen', instance, pid: process.pid, windows: pages.size, bookId: book?.id ?? null, title: book?.title ?? '', page: book ? place(book)?.page ?? 1 : null, answering: Boolean(turn?.itemId) });
+    }
+    if (at === 'GET /notes') return book ? sendJson(res, notesOf(book)) : sendJson(res, { bookId: null, rev, items: [], marks: [], off: [], notices: [] });
+    if (at === 'POST /report') {
+      const { name, value } = await bodyJson(req);
+      if (name === 'open') {
+        if (!book || value?.bookId !== book.id) return ok(); // 说的是换走的那本
+        const now = place(book);
+        if (value.total && now?.total !== value.total) writeJsonAtomic(book.placeFile, { page: value.page, f: 0, zoom: 1, ...now, total: value.total });
+      }
+      waits.get(name)?.(value);
+      return ok();
+    }
+    if (at === 'POST /open') {
+      const b = await bodyJson(req);
+      let pdf = b.pdf;
+      if (!pdf && b.id) { const dir = storeFor(b.id).dir; pdf = [readJson(join(dir, '书.json'), {}).pdf, join(dir, '原书.pdf')].find(p => p && fs.existsSync(p)); }
+      pdf ??= book?.pdf;
+      if (!pdf || !fs.existsSync(pdf)) return sendJson(res, { error: pdf ? `找不到 ${pdf}` : '这本书的 PDF 不在原来的地方了' }, 404);
+      const isSame = book && resolve(pdf) === book.pdf;
+      if (!isSame && turn?.itemId && !b.force) return sendJson(res, { error: '窗口里正在回答，换书会打断它', busy: true }, 409);
+      if (!isSame) loadBook(pdf);
+      const total = place(book)?.total;
+      const over = b.page && total && b.page > total ? b.page : 0;
+      if (over) b.page = null;
+      if (b.page) writeJsonAtomic(book.placeFile, { zoom: 1, ...place(book), page: b.page, f: 0 });
+      const wait = b.wait === false ? null : waitPage('open', 20000);
+      tellPages({ type: isSame ? 'goto' : 'book', page: b.page ?? null });
+      if (!pages.size && Date.now() - launchedAt > 20000 && (canOpen || b.window)) openWindow(address);
+      if (over) return sendJson(res, { error: `这本书只有 ${total} 页，没有第 ${over} 页` }, 400);
+      const shown = pages.size || Date.now() - launchedAt < 20000 ? await wait : null;
+      return sendJson(res, { bookId: book.id, title: book.title, page: shown?.page ?? place(book)?.page ?? 1, total: shown?.total ?? place(book)?.total ?? null, shown: Boolean(shown), windows: pages.size, error: shown?.error });
+    }
+    if (at === 'POST /ai') {
+      const { bookId, ...b } = await bodyJson(req);
+      const store = storeFor(bookId);
+      // 引的原文先请页面在那一页找一遍，找不到就不加
+      const quote = b.marks?.find(m => m.quote);
+      let found = null;
+      if (quote && store === book && pages.size) {
+        found = waitPage(`found-${quote.id}`, 5000);
+        tellPages({ type: 'find', id: quote.id, quote: quote.quote, page: quote.page });
+        found = await found;
+        if (found === false) return sendJson(res, { error: `第 ${quote.page} 页上没有这句原文，标注没有加`, missing: true }, 422);
+      }
+      applyAi(store, b);
+      if (store !== book) return sendJson(res, { shown: false, found: null });
+      tellPages({ type: 'notes', ai: [...(b.items ?? []), ...(b.marks ?? [])].map(x => x.id) });
+      return sendJson(res, { shown: pages.size > 0, found });
     }
 
     if (at === 'GET /state') return sendJson(res, getStatePayload());
@@ -459,15 +585,15 @@ const server = createServer(async (req, res) => {
     }
 
     if (at === 'POST /place') {
-      const { bookId, ...place } = await bodyJson(req);
-      checkBook(bookId);
-      writeJsonAtomic(book.placeFile, place);
+      const { bookId, ...now } = await bodyJson(req);
+      const b = storeFor(bookId), total = place(b)?.total;
+      writeJsonAtomic(b.placeFile, { ...(total ? { total } : {}), ...now });
       return ok();
     }
     if (at === 'POST /marks') {
       const { bookId, ...c } = await bodyJson(req);
-      checkBook(bookId);
-      changeMarks(book, c);
+      changeMarks(storeFor(bookId), c);
+      changed();
       return ok();
     }
     if (at === 'POST /settings') {
@@ -500,11 +626,12 @@ const server = createServer(async (req, res) => {
       const b = await bodyJson(req);
       if (turn && !look) drop('已停止生成');
       res.writeHead(200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store' });
-      return await answer(res, b);
+      return await answer(res, b, from);
     }
     if (req.method === 'DELETE' && pathname.startsWith('/items/')) {
       const id = decodeURIComponent(pathname.slice('/items/'.length));
       if (!deleteItem(id)) return void res.writeHead(404).end();
+      changed();
       return ok();
     }
     if (at === 'POST /open-book') {
@@ -512,6 +639,7 @@ const server = createServer(async (req, res) => {
       const chosen = pickPdf('圈问：选一个 PDF');
       if (!chosen) return sendJson(res, { cancelled: true });
       loadBook(chosen);
+      tellPages({ type: 'book' }, from);
       return sendJson(res, { ok: true, state: getStatePayload() });
     }
     if (at === 'POST /switch-book') {
@@ -530,6 +658,7 @@ const server = createServer(async (req, res) => {
         return sendJson(res, { error: '找不到这本 PDF，可能已被移动或删除' }, 404);
       }
       loadBook(target);
+      tellPages({ type: 'book' }, from);
       return sendJson(res, { ok: true, state: getStatePayload() });
     }
     if (at === 'POST /upload-book') {
@@ -544,6 +673,7 @@ const server = createServer(async (req, res) => {
       const storedPdf = join(dir, '原书.pdf');
       fs.writeFileSync(storedPdf, buf);
       loadBook(storedPdf, cleanTitle);
+      tellPages({ type: 'book' }, from);
       return sendJson(res, { ok: true, state: getStatePayload() });
     }
     if (at === 'POST /open-folder') {
@@ -564,14 +694,11 @@ const server = createServer(async (req, res) => {
       return void res.end(text);
     }
     if (at === 'GET /alive') {
-      open++;
       clearTimeout(quitting);
-      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' }).write(':\n\n');
-      return void req.on('close', () => {
-        if (--open === 0 && !process.env.QW_KEEP_ALIVE) {
-          quitting = setTimeout(() => { drop('关掉了'); process.exit(0); }, 8000);
-        }
-      });
+      const me = { id: url.searchParams.get('c'), res };
+      pages.add(me);
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' }).write(`data: ${JSON.stringify({ type: 'hello', rev, bookId: book?.id ?? null })}\n\n`);
+      return void req.on('close', () => { pages.delete(me); if (!pages.size) quitSoon(QUIT_MS); });
     }
 
     const file = resolve(dist, '.' + (pathname === '/' ? '/index.html' : decodeURIComponent(pathname)));
@@ -589,12 +716,18 @@ const server = createServer(async (req, res) => {
   }
 });
 
-server.listen(Number(process.env.QW_PORT ?? 0), '127.0.0.1', () => {
-  ready = true;
-  const url = `http://127.0.0.1:${server.address().port}/?k=${key}`;
-  console.log(url);
-  if (book) claude();
-  if (!process.env.QW_PORT && isWin) {
-    spawn('cmd.exe', ['/c', 'start', '', 'msedge', `--app=${url}`], { windowsHide: true, detached: true, stdio: 'ignore' }).unref();
+server.listen(Number(process.env.QW_PORT ?? 0), '127.0.0.1', async () => {
+  const other = await findServer(data); // 两下双击挨得很近：后写连接文件的那个让开
+  if (other.state === 'live') {
+    if (canOpen) openWindow(other.url);
+    console.log('圈问已经开着，交给它了');
+    return process.exit(0);
   }
+  ready = true;
+  address = `http://127.0.0.1:${server.address().port}/?k=${key}`;
+  writeLink(data, { instance, pid: process.pid, port: server.address().port, key, startedAt: new Date().toISOString() });
+  console.log(address);
+  if (book) claude();
+  if (canOpen) openWindow(address);
+  if (process.env.QW_OPEN) quitSoon(Math.max(QUIT_MS, 90000)); // 命令行叫起来的，窗口一直没开成就别一直占着
 });

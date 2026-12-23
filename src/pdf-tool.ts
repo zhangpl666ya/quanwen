@@ -33,7 +33,7 @@ interface Host {
   store: { get(key: string): Promise<unknown>; put(key: string, value: unknown): Promise<unknown> };
   onPageChange?(page: number, total: number): void;
   onModeChange?(mode: PdfMode): void;
-  onTagClick?(id: string): void;
+  onTagClick?(id: string, at: { x: number; y: number }): void;
   onTocToggle?(): void;
   onUndo?(): void;
   onRedo?(): void;
@@ -54,6 +54,7 @@ interface Slot {
   /** 文字层排版时的比例（--total-scale-factor 就停在它上面）；宽度变了只给文字层一个 transform 缩放，不重排 */
   textScale?: number | null;
 }
+interface Hit { n: number; boxes: [number, number, number, number][] }
 const SVG = 'http://www.w3.org/2000/svg';
 const ICONS = {
   toc: 'M3.5 5.5h13M3.5 10h9M3.5 14.5h11',
@@ -182,10 +183,24 @@ export function activate(host: Host) {
     return p;
   }
 
+  /** 引的原文：知道在哪一页就只认那一页（page），不知道才整本找 */
+  const quoteKey = (a: Anchor) => `${a.page ?? ''}|${String(a.quote ?? '')}`;
+  const quoteBusy = new Map<string, Promise<Hit | null>>();
+  function locate(a: Anchor): Promise<Hit | null> {
+    const k = quoteKey(a);
+    let p = quoteBusy.get(k);
+    if (!p) {
+      const g = gen;
+      p = findQuote(String(a.quote ?? ''), a.page ? Number(a.page) : undefined).then(h => { if (g === gen) quoteBoxes.set(k, h); return h; });
+      quoteBusy.set(k, p);
+    }
+    return p;
+  }
+
   /** 原文在哪一页、占哪几块（去掉空白再比：PDF 的字里空格、换行常常和选中的不一样） */
-  async function findQuote(quote: string, only?: number): Promise<{ n: number; boxes: [number, number, number, number][] } | null> {
+  async function findQuote(quote: string, only?: number): Promise<Hit | null> {
     const q = strip(quote);
-    if (!q || !doc) return null;
+    if (!q || !doc || (only && only > doc.numPages)) return null;
     for (let n = only ?? 1; n <= (only ?? doc.numPages); n++) {
       const runs = await runsOf(n).catch(() => [] as Run[]);
       const idx: [number, number][] = [];
@@ -298,7 +313,7 @@ export function activate(host: Host) {
 
   // ── 指着的地方：画在每一页上 ──
   const pending = new Map<number, Inner>();   // 刚画完、还在等主人在"标注"里决定的那一处
-  const quoteBoxes = new Map<string, { n: number; boxes: [number, number, number, number][] } | null>();
+  const quoteBoxes = new Map<string, Hit | null>();
 
   function shape(svg: SVGSVGElement, inner: Inner | null, cls: string) {
     if (!inner) return null;
@@ -356,7 +371,7 @@ export function activate(host: Host) {
       d.addEventListener('click', e => {
         if (mode === 'erase') return;
         e.stopPropagation();
-        host.onTagClick?.(id);
+        host.onTagClick?.(id, { x: e.clientX, y: e.clientY });
       });
     }
     s.tags.append(d);
@@ -379,9 +394,10 @@ export function activate(host: Host) {
         const [, y0, x1] = boxOf(inner);
         if (r.tag) tag(s, x1, y0, r.tag, clsOf(r), r.id, r.note ? `#${r.tag} ${r.note}（点击定位到问答）` : undefined);
       } else if (a.kind === 'text') {
-        const q = String(a.quote ?? '');
+        const q = quoteKey(a);
         const hit = quoteBoxes.get(q);
-        if (hit === undefined) { void findQuote(q).then(h => { quoteBoxes.set(q, h); if (h) { const ss = slots[h.n - 1]; if (ss) paintMarks(ss); } }); continue; }
+        if (hit === undefined) { if (!a.page || Number(a.page) === s.n) void locate(a).then(h => { const ss = slots[(h?.n ?? Number(a.page ?? 0)) - 1]; if (ss && near.has(ss)) paintMarks(ss); }); continue; }
+        if (!hit && a.page && Number(a.page) === s.n && r.tag) tag(s, 0.86, 0.03, r.tag, clsOf(r), r.id, r.note); // 这一页没找到原文：标签放在页角，不让它没影
         if (!hit || hit.n !== s.n) continue;
         for (const [x0, y0, x1, y1] of hit.boxes) {
           const node = shape(s.svg, { kind: 'region', x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, `${clsOf(r)} is-text`);
@@ -424,7 +440,7 @@ export function activate(host: Host) {
     };
     const inBox = ([a, b, c, d]: [number, number, number, number]) => px >= a * W - reach && px <= c * W + reach && py >= b * H - reach && py <= d * H + reach;
     return (v?.anchors ?? []).filter(r => {
-      if (r.anchor.kind === 'text') { const h = quoteBoxes.get(String(r.anchor.quote ?? '')); return !!h && h.n === s.n && h.boxes.some(inBox); }
+      if (r.anchor.kind === 'text') { const h = quoteBoxes.get(quoteKey(r.anchor)); return !!h && h.n === s.n && h.boxes.some(inBox); }
       const inner = r.anchor.kind === 'page' && Number(r.anchor.page) === s.n ? innerOf(r.anchor) : null;
       if (!inner) return false;
       if (inner.kind !== 'stroke') return inBox(boxOf(inner));
@@ -749,6 +765,7 @@ export function activate(host: Host) {
     slots = [];
     texts.clear();
     quoteBoxes.clear();
+    quoteBusy.clear();
     pagesEl!.replaceChildren();
     const old = doc;
     doc = null;
@@ -831,7 +848,6 @@ export function activate(host: Host) {
   async function reset() { shown = null; gen++; io?.disconnect(); for (const s of slots) drop(s); slots = []; pagesEl?.replaceChildren(); const d = doc; doc = null; await d?.loadingTask.destroy(); }
 
   const apply = (patch: Partial<View>) => {
-    if ('anchors' in patch) quoteBoxes.clear();
     v = { ...v!, ...patch };
     return render();
   };
@@ -844,7 +860,7 @@ export function activate(host: Host) {
     const a = ref.anchor;
     let n = 0, box: [number, number, number, number] | null = null;
     if (a.kind === 'page') { n = Number(a.page); const inner = innerOf(a); if (inner) box = boxOf(inner); }
-    else if (a.kind === 'text') { const h = await findQuote(String(a.quote ?? '')); if (h) { n = h.n; box = h.boxes[0]; quoteBoxes.set(String(a.quote ?? ''), h); } }
+    else if (a.kind === 'text') { const h = await locate(a); if (h) { n = h.n; box = h.boxes[0]; } else n = Number(a.page ?? 0); }
     const s = slots[n - 1];
     if (!s) return;
     const r = s.el.getBoundingClientRect();
@@ -856,7 +872,7 @@ export function activate(host: Host) {
       pane.scrollTo({ top: pane.scrollTop + y - pr.top - (box ? pr.height / 2 : 8), behavior: reduce ? 'auto' : 'smooth' });
     } else s.el.scrollIntoView({ block: 'center' });
     // 滚过去以后那一页可能重画（画布、标记都换新的）：闪的那一处记 1.5 秒，重画时照样闪
-    flashing = { n, key: innerOf(a) ? JSON.stringify(innerOf(a)) : '', q: a.kind === 'text' ? String(a.quote ?? '') : '', until: Date.now() + 1500 };
+    flashing = { n, key: innerOf(a) ? JSON.stringify(innerOf(a)) : '', q: a.kind === 'text' ? quoteKey(a) : '', until: Date.now() + 1500 };
     paintMarks(s);
     if (!s.svg.querySelector('.pdf-m.is-flash')) { s.el.classList.remove('is-flash'); void s.el.offsetWidth; s.el.classList.add('is-flash'); }
   }
@@ -1011,7 +1027,7 @@ export function activate(host: Host) {
       el?.replaceChildren(); el = root = pagesEl = note = bar = null;
     },
     operations: {},
-    anchors: { describe, look, reveal: (ref: AnchorRef) => void reveal(ref) },
+    anchors: { describe, look, locate, reveal: (ref: AnchorRef) => void reveal(ref) },
     goToPage,
     setMode,
     setZoom,
