@@ -334,6 +334,7 @@ function cancelLook(id) {
 }
 
 async function runMockStream(item, where) {
+  const mine = turn; // 只喂自己那一轮：停下后马上再问，旧的不能混进新的
   const chunks = [
     `这一处的核心结论是把局部变化写成**线性近似**，并用积分余项控制误差。\n\n`,
     `### 推导步骤\n\n`,
@@ -345,11 +346,11 @@ async function runMockStream(item, where) {
     "```python\nimport math\nx0, dx = 1.0, 0.01\napprox = math.sin(x0) + math.cos(x0) * dx\nprint(abs(math.sin(x0 + dx) - approx))\n```\n",
   ];
   for (const c of chunks) {
-    if (!turn) return;
-    turn.text(c);
+    if (turn !== mine) return;
+    mine.text(c);
     await new Promise(r => setTimeout(r, 35));
   }
-  turn?.end(null);
+  if (turn === mine) mine.end(null);
 }
 
 async function answer(res, { item, where, images = [], crop, lookId }) {
